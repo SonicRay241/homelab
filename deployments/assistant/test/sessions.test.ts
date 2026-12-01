@@ -277,6 +277,295 @@ describe("SessionStore", () => {
     expect(store.search("user-a", "missing")).toEqual([]);
   });
 
+  it("stores the latest compaction per conversation and user", async () => {
+    const store = open(await dbFile());
+    store.saveCompaction({
+      conversationId: "conv_1",
+      userHash: "user-a",
+      agentId: "default",
+      createdAt: 100,
+      coveredTurns: 2,
+      keepTurns: 2,
+      summarizedMessages: 4,
+      summary: "OLD",
+      beforeTokens: 900,
+      afterTokens: 100,
+    });
+    store.saveCompaction({
+      conversationId: "conv_1",
+      userHash: "user-a",
+      agentId: "default",
+      createdAt: 200,
+      coveredTurns: 3,
+      keepTurns: 2,
+      summarizedMessages: 6,
+      summary: "NEW",
+      beforeTokens: 1_200,
+      afterTokens: 80,
+    });
+    store.saveCompaction({
+      conversationId: "conv_1",
+      userHash: "user-b",
+      agentId: "default",
+      createdAt: 300,
+      coveredTurns: 1,
+      keepTurns: 2,
+      summarizedMessages: 2,
+      summary: "OTHER",
+      beforeTokens: 500,
+      afterTokens: 50,
+    });
+
+    expect(store.latestCompaction("conv_1", "user-a")).toMatchObject({ summary: "NEW", coveredTurns: 3 });
+    expect(store.latestCompaction("conv_1", "user-b")?.summary).toBe("OTHER");
+    expect(store.latestCompaction("conv_2", "user-a")).toBeNull();
+  });
+
+  it("resolves a conversation before saving and respects an explicit conversation", async () => {
+    const file = await dbFile();
+    const store = open(file);
+    const turn1 = [user("hi"), assistant([text("ok")])];
+    store.save({
+      responseId: "resp_1",
+      userHash: "user-a",
+      agentId: "default",
+      createdAt: 100,
+      systemPrompt: "system",
+      messages: turn1,
+      response: { id: "resp_1" },
+      replay: true,
+    });
+
+    const replay = [...turn1, user("again"), assistant([text("done")])];
+    expect(
+      store.resolveConversation({
+        userHash: "user-a",
+        agentId: "default",
+        messages: replay.slice(0, -1),
+        replay: true,
+        responseId: "resp_2",
+      })?.conversationId,
+    ).toBe("resp_1");
+    expect(
+      store.resolveConversation({
+        userHash: "user-a",
+        agentId: "default",
+        messages: replay,
+        previousResponseId: "resp_1",
+        responseId: "resp_2",
+      })?.conversationId,
+    ).toBe("resp_1");
+
+    store.save({
+      responseId: "resp_2",
+      conversationId: "resp_1",
+      previousResponseId: null,
+      userHash: "user-a",
+      agentId: "default",
+      createdAt: 200,
+      systemPrompt: "system",
+      messages: replay,
+      response: { id: "resp_2" },
+      replay: true,
+    });
+    expect(store.get("resp_2", "user-a")?.conversationId).toBe("resp_1");
+    expect(rowCount(file, "chat_log")).toBe(4);
+  });
+
+  it("starts a new conversation when branching from an extended response", async () => {
+    const store = open(await dbFile());
+    const turn1 = [user("hi"), assistant([text("ok")])];
+    store.save({
+      responseId: "resp_1",
+      userHash: "user-a",
+      agentId: "default",
+      createdAt: 100,
+      systemPrompt: "system",
+      messages: turn1,
+      response: { id: "resp_1" },
+      replay: true,
+    });
+
+    const continued = [...turn1, user("again"), assistant([text("done")])];
+    expect(
+      store.resolveConversation({
+        userHash: "user-a",
+        agentId: "default",
+        messages: continued,
+        previousResponseId: "resp_1",
+        responseId: "resp_2",
+      }),
+    ).toMatchObject({ conversationId: "resp_1" });
+    store.save({
+      responseId: "resp_2",
+      previousResponseId: "resp_1",
+      userHash: "user-a",
+      agentId: "default",
+      createdAt: 200,
+      systemPrompt: "system",
+      messages: continued,
+      response: { id: "resp_2" },
+    });
+
+    const branch = [...turn1, user("other"), assistant([text("branch")])];
+    expect(
+      store.resolveConversation({
+        userHash: "user-a",
+        agentId: "default",
+        messages: branch,
+        previousResponseId: "resp_1",
+        responseId: "resp_3",
+      }),
+    ).toMatchObject({ conversationId: "resp_3", start: 0, forkFrom: "resp_1" });
+    store.save({
+      responseId: "resp_3",
+      conversationId: "resp_3",
+      previousResponseId: null,
+      userHash: "user-a",
+      agentId: "default",
+      createdAt: 300,
+      systemPrompt: "system",
+      messages: branch,
+      response: { id: "resp_3" },
+    });
+    expect(store.get("resp_3", "user-a")?.conversationId).toBe("resp_3");
+    expect(store.get("resp_3", "user-a")?.messages).toEqual(branch);
+
+    const next = [...branch, user("next"), assistant([text("n")])];
+    expect(
+      store.resolveConversation({
+        userHash: "user-a",
+        agentId: "default",
+        messages: next,
+        previousResponseId: "resp_3",
+        responseId: "resp_4",
+      }),
+    ).toMatchObject({ conversationId: "resp_3" });
+  });
+
+  it("archives covered raw turns to a document and keeps replay offsets aligned", async () => {
+    const store = open(await dbFile());
+    const documents = await mkdtemp(join(tmpdir(), "assistant-documents-"));
+    dirs.push(documents);
+    const units = [1, 2, 3, 4, 5, 6].flatMap((n) => [user(`u${n}`), assistant([text(`a${n}`)])]);
+    store.save({
+      responseId: "resp_a",
+      userHash: "user-a",
+      agentId: "default",
+      createdAt: 100,
+      systemPrompt: "system",
+      messages: units,
+      response: { id: "resp_a" },
+      replay: true,
+    });
+    store.saveCompaction({
+      conversationId: "resp_a",
+      userHash: "user-a",
+      agentId: "default",
+      createdAt: 150,
+      coveredTurns: 4,
+      keepTurns: 4,
+      summarizedMessages: 8,
+      summary: "SUMMARY",
+      beforeTokens: 1_000,
+      afterTokens: 100,
+    });
+
+    const archived = store.archiveRawLogs({
+      conversationId: "resp_a",
+      userHash: "user-a",
+      keepTurns: 4,
+      documentsDir: documents,
+    });
+    expect(archived?.archivedTurns).toBe(2);
+    const document = await Bun.file(join(documents, "resp_a.md")).text();
+    expect(document).toContain("u1");
+    expect(document).toContain("a1");
+    expect(document).not.toContain("u5");
+    expect(store.get("resp_a", "user-a")?.messages).toHaveLength(8);
+    expect(store.latestCompaction("resp_a", "user-a")?.coveredTurns).toBe(2);
+    expect(store.conversationMeta("resp_a", "user-a")).toMatchObject({ archivedTurns: 2 });
+
+    const replay = [...units, user("u7")];
+    const resolved = store.resolveConversation({
+      userHash: "user-a",
+      agentId: "default",
+      messages: replay,
+      replay: true,
+      responseId: "resp_b",
+    });
+    expect(resolved).toMatchObject({ conversationId: "resp_a", archivedTurns: 2, start: 12 });
+  });
+
+  it("upgrades a master-branch database in place", async () => {
+    const file = await dbFile();
+    const master = new Database(file, { create: true });
+    master.run(`
+      CREATE TABLE session (
+        response_id TEXT PRIMARY KEY,
+        conversation_id TEXT NOT NULL,
+        previous_response_id TEXT,
+        user_hash TEXT NOT NULL,
+        agent_id TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        system_prompt TEXT NOT NULL,
+        response TEXT NOT NULL,
+        checkpoint INTEGER NOT NULL DEFAULT 0
+      )
+    `);
+    master.run(`
+      CREATE TABLE chat_log (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT NOT NULL REFERENCES session(response_id),
+        conversation_id TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        created_at INTEGER NOT NULL,
+        role TEXT NOT NULL,
+        message TEXT NOT NULL,
+        search_text TEXT NOT NULL
+      )
+    `);
+    master.prepare("INSERT INTO session VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)").run(
+      "resp_1", "resp_1", null, "user-a", "default", 100, "system", '{"id":"resp_1"}', 0,
+    );
+    master.prepare("INSERT INTO session VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)").run(
+      "resp_2", "resp_1", "resp_1", "user-a", "default", 200, "system", '{"id":"resp_2"}', 0,
+    );
+    const insertLog = master.prepare(
+      "INSERT INTO chat_log (session_id, conversation_id, seq, created_at, role, message, search_text) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    );
+    const turn1 = [user("hi"), assistant([text("ok")])];
+    const turn2 = [user("again"), assistant([text("done")])];
+    turn1.forEach((message, seq) => insertLog.run("resp_1", "resp_1", seq, 100, message.role, JSON.stringify(message), "log"));
+    turn2.forEach((message, seq) => insertLog.run("resp_2", "resp_1", seq, 200, message.role, JSON.stringify(message), "log"));
+    master.close();
+
+    const store = open(file);
+    expect(store.get("resp_2", "user-a")?.messages).toEqual([...turn1, ...turn2]);
+    expect(store.conversationMeta("resp_1", "user-a")).toMatchObject({ archivedTurns: 0 });
+    expect(store.latestCompaction("resp_1", "user-a")).toBeNull();
+
+    const next = [...turn1, ...turn2, user("next"), assistant([text("n")])];
+    store.save({
+      responseId: "resp_3",
+      conversationId: "resp_1",
+      start: 4,
+      previousResponseId: "resp_2",
+      userHash: "user-a",
+      agentId: "default",
+      createdAt: 300,
+      systemPrompt: "system",
+      messages: next,
+      response: { id: "resp_3" },
+    });
+    expect(store.get("resp_3", "user-a")?.messages).toEqual(next);
+    expect(rowCount(file, "chat_log")).toBe(6);
+
+    const version = new Database(file);
+    expect(version.query("PRAGMA user_version").get()).toMatchObject({ user_version: 2 });
+    version.close();
+  });
+
   it("migrates the legacy full-snapshot schema into turns and chat rows", async () => {
     const file = await dbFile();
     const messages = [user("the vault path is /srv/vault"), assistant([text("I will remember that.")])];

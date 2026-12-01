@@ -17,7 +17,14 @@ import {
   type AssistantConfig,
   type ReasoningEffort,
 } from "./config.ts";
-import { compactMessages, compactionTokenThreshold, createLlmSummarizer } from "./compaction.ts";
+import {
+  compactMessages,
+  compactionTokenThreshold,
+  createLlmSummarizer,
+  decodeCompactionItem,
+  splitUnits,
+  summarizerModel,
+} from "./compaction.ts";
 import { isRecord } from "./guards.ts";
 import { MemoryStore, memoryInstructions } from "./memory.ts";
 import { resolveSkillReferences, SkillStore, skillsInstructions, skillDirectory } from "./skills.ts";
@@ -142,6 +149,17 @@ function instructionsText(value: unknown): string {
 
 function numberField(value: unknown, fallback: number): number {
   return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+}
+
+/** OpenAI server-side compaction: `context_management: [{type:"compaction", compact_threshold}]`. */
+function requestCompactionThreshold(body: Record<string, unknown>): number | undefined {
+  if (!Array.isArray(body.context_management)) return undefined;
+  for (const entry of body.context_management) {
+    if (!isRecord(entry) || entry.type !== "compaction") continue;
+    const value = entry.compact_threshold;
+    if (typeof value === "number" && Number.isFinite(value) && value > 0) return Math.floor(value);
+  }
+  return undefined;
 }
 
 function toolChoice(value: unknown): "auto" | "none" | "required" | { type: "function"; function: { name: string } } {
@@ -585,7 +603,9 @@ export async function runResponse(options: RunOptions): Promise<Record<string, u
   }
 
   const knownNames = collectToolNames(previous?.messages ?? []);
-  const converted = convertInput(normalized.input, knownNames);
+  const converted = convertInput(normalized.input, knownNames, (encrypted) =>
+    decodeCompactionItem(encrypted, config.apiKey),
+  );
   const history = previous?.messages ?? [];
   if (!history.length && !converted.messages.length) {
     throw new RequestError("input is required");
@@ -639,24 +659,91 @@ export async function runResponse(options: RunOptions): Promise<Record<string, u
   const clientToolNames = new Set(normalized.clientTools.map((tool) => tool.name));
   const tools: AgentTool[] = [...serverTools, ...normalized.clientTools.map(clientToolStub)];
 
+  const id = newId("resp");
+  const storedContext = contextMessages.filter(
+    (message) => !(message.role === "toolResult" && clientToolNames.has(message.toolName)),
+  );
+  const conversation = sessionStore.resolveConversation({
+    userHash,
+    agentId: config.agentId,
+    messages: storedContext,
+    previousResponseId: normalized.previousResponseId,
+    replay: options.replay === true,
+    responseId: id,
+  });
+  const conversationId = conversation?.conversationId;
+  const skipTurns = conversation?.archivedTurns ?? 0;
+  const effectiveStored =
+    skipTurns > 0 ? splitUnits(storedContext).slice(skipTurns).flat() : storedContext;
+  const effectiveContext =
+    skipTurns > 0 ? splitUnits(contextMessages).slice(skipTurns).flat() : contextMessages;
+  const deltaStart = Math.max(0, (conversation?.start ?? 0) - (storedContext.length - effectiveStored.length));
+  if (conversation?.forkFrom) {
+    // A branch gets its own chat log seeded from the fork point; carry the summary forward.
+    const parentCompaction = sessionStore.latestCompaction(conversation.forkFrom, userHash);
+    if (parentCompaction) {
+      sessionStore.saveCompaction({
+        conversationId: conversation.conversationId,
+        userHash,
+        agentId: config.agentId,
+        createdAt: Date.now(),
+        coveredTurns: parentCompaction.coveredTurns,
+        keepTurns: parentCompaction.keepTurns,
+        summarizedMessages: parentCompaction.summarizedMessages,
+        summary: parentCompaction.summary,
+        beforeTokens: parentCompaction.beforeTokens,
+        afterTokens: parentCompaction.afterTokens,
+      });
+    }
+  }
+  const previousCompaction =
+    converted.compaction || !conversationId ? null : sessionStore.latestCompaction(conversationId, userHash);
+
+  const compactionStarted = performance.now();
+  const summaryModel = summarizerModel(model, config.compactionModel);
   const compaction = await compactMessages({
     systemPrompt,
-    messages: contextMessages,
+    messages: effectiveContext,
     tools,
     keepTurns: config.compactionKeepTurns,
-    thresholdTokens: compactionTokenThreshold(config),
-    summarizer: createLlmSummarizer(model, config.apiKey),
+    thresholdTokens: requestCompactionThreshold(body) ?? compactionTokenThreshold(config),
+    autoCompact: config.autoCompact,
+    previous: previousCompaction
+      ? { summary: previousCompaction.summary, coveredTurns: previousCompaction.coveredTurns }
+      : null,
+    summarizer: createLlmSummarizer(summaryModel, config.apiKey),
   });
   if (compaction.compacted) {
     console.log(
       `[compaction] agent=${config.agentId} user=${userHash} before=${compaction.beforeTokens} ` +
-        `after=${compaction.afterTokens} dropped=${compaction.droppedMessages}`,
+        `after=${compaction.afterTokens} dropped=${compaction.droppedMessages} covered=${compaction.coveredTurns}`,
     );
+    options.telemetry?.recordCompaction({
+      agent: config.agentId,
+      created: Boolean(compaction.entry),
+      reused: !compaction.entry,
+      beforeTokens: compaction.beforeTokens,
+      afterTokens: compaction.afterTokens,
+      coveredTurns: compaction.coveredTurns,
+      keepTurns: config.compactionKeepTurns,
+      summarizedMessages: compaction.entry?.summarizedMessages ?? 0,
+      durationMs: performance.now() - compactionStarted,
+      model: summaryModel.id,
+    });
   }
-  // The whole transcript is initial state; `prompt([])` runs the model without
-  // replaying those messages as events. Passing them to `prompt()` made pi emit
-  // `message_end` for replayed assistant turns, re-sending old tool calls.
-  const initialMessages = compaction.compacted ? compaction.messages : contextMessages;
+  if (normalized.store && compaction.entry) {
+    sessionStore.saveCompaction({
+      conversationId: conversationId ?? id,
+      userHash,
+      agentId: config.agentId,
+      createdAt: Date.now(),
+      ...compaction.entry,
+    });
+  }
+  // The whole effective context is initial state; `prompt([])` runs the model
+  // without replaying those messages as events. Passing them to `prompt()` made
+  // pi emit `message_end` for replayed assistant turns, re-sending old tool calls.
+  const initialMessages = compaction.messages;
 
   if (config.maxInputTokens > 0 && compaction.afterTokens > config.maxInputTokens) {
     throw new RequestError(
@@ -666,7 +753,6 @@ export async function runResponse(options: RunOptions): Promise<Record<string, u
     );
   }
 
-  const id = newId("resp");
   const emitter = new ResponseEmitter({
     id,
     model: normalized.requestedModel,
@@ -739,13 +825,17 @@ export async function runResponse(options: RunOptions): Promise<Record<string, u
   );
 
   if (normalized.store) {
-    const storedMessages = agent.state.messages.filter(
-      (message) => !(message.role === "toolResult" && clientToolNames.has(message.toolName)),
-    );
+    const newMessages = agent.state.messages.slice(initialMessages.length);
+    const storedMessages = [
+      ...effectiveStored,
+      ...newMessages.filter((message) => !(message.role === "toolResult" && clientToolNames.has(message.toolName))),
+    ];
     try {
       sessionStore.save({
         responseId: id,
-        previousResponseId: normalized.previousResponseId,
+        conversationId: conversationId ?? id,
+        start: deltaStart,
+        previousResponseId: conversation?.forkFrom ? null : normalized.previousResponseId,
         userHash,
         agentId: config.agentId,
         createdAt: Date.now(),
@@ -756,6 +846,29 @@ export async function runResponse(options: RunOptions): Promise<Record<string, u
       });
     } catch (error) {
       console.error(`[sessions] failed to save ${id} for agent ${config.agentId}: ${String(error)}`);
+    }
+    if (config.rawLogTurns > 0) {
+      try {
+        const archived = sessionStore.archiveRawLogs({
+          conversationId: conversationId ?? id,
+          userHash,
+          keepTurns: config.rawLogTurns,
+          documentsDir: join(workspaceDirectory(config, userHash), "documents"),
+        });
+        if (archived) {
+          console.log(
+            `[compaction] archived agent=${config.agentId} user=${userHash} turns=${archived.archivedTurns} ` +
+              `document=${archived.documentPath}`,
+          );
+          options.telemetry?.recordArchive({
+            agent: config.agentId,
+            archivedTurns: archived.archivedTurns,
+            documentPath: archived.documentPath,
+          });
+        }
+      } catch (error) {
+        console.error(`[sessions] failed to archive raw logs for ${conversationId ?? id}: ${String(error)}`);
+      }
     }
   }
 

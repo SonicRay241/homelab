@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { decodeCompactionItem, encodeCompactionItem } from "../src/compaction.ts";
 import { collectToolNames, convertInput, extractClientTools, outputFunctionCallItem, responseShape } from "../src/openai.ts";
 
 describe("convertInput", () => {
@@ -56,6 +57,35 @@ describe("convertInput", () => {
     const [assistant] = converted.messages;
     if (assistant?.role !== "assistant") throw new Error("expected assistant");
     expect(assistant.content.map((part) => part.type)).toEqual(["text", "toolCall"]);
+  });
+
+  it("replays a compaction item and drops items before it", () => {
+    const secret = "test-secret";
+    const encrypted = encodeCompactionItem(
+      { summary: "SUM", coveredTurns: 2, keepTurns: 1, createdAt: 1, beforeTokens: 10, afterTokens: 2 },
+      secret,
+    );
+    const converted = convertInput(
+      [
+        { role: "user", content: "old" },
+        { type: "compaction", encrypted_content: encrypted },
+        { role: "user", content: "new" },
+      ],
+      new Map(),
+      (value) => decodeCompactionItem(value, secret),
+    );
+    expect(converted.compaction?.summary).toBe("SUM");
+    expect(converted.messages).toHaveLength(2);
+    expect(String(converted.messages[0]?.content)).toContain("SUM");
+    expect(converted.messages[1]).toMatchObject({ role: "user", content: "new" });
+
+    const tampered = convertInput(
+      [{ type: "compaction", encrypted_content: `${encrypted.slice(0, -2)}xx` }],
+      new Map(),
+      (value) => decodeCompactionItem(value, secret),
+    );
+    expect(tampered.messages).toHaveLength(0);
+    expect(tampered.compaction).toBeUndefined();
   });
 
   it("converts data-url images and drops remote images", () => {

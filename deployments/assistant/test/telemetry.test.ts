@@ -24,6 +24,7 @@ type OtlpValue = { stringValue?: string; intValue?: string | number; boolValue?:
 type OtlpSpan = {
   name: string;
   attributes?: { key: string; value: OtlpValue }[];
+  events?: { name: string; attributes?: { key: string; value: OtlpValue }[] }[];
 };
 type OtlpPayload = { resourceSpans?: { scopeSpans?: { spans?: OtlpSpan[] }[] }[] };
 
@@ -101,5 +102,42 @@ describe("OTEL export", () => {
     expect(metrics).toContain("assistant.tokens");
     expect(metrics).toContain("gen_ai.token.type");
     expect(metrics).toContain("beam:cloud");
+  });
+
+  it("exports compaction and archive events and metrics", async () => {
+    const request = telemetry.request("POST", "/v1/responses", "/v1/responses", { "assistant.agent": "default" });
+    request.recordCompaction({
+      agent: "default",
+      created: true,
+      reused: false,
+      beforeTokens: 1_000,
+      afterTokens: 100,
+      coveredTurns: 4,
+      keepTurns: 2,
+      summarizedMessages: 8,
+      durationMs: 12,
+      model: "small-model",
+    });
+    request.recordArchive({ agent: "default", archivedTurns: 3, documentPath: "/tmp/doc.md" });
+    request.finish(200);
+    await telemetry.forceFlush();
+
+    const span = exportedSpans().find((candidate) =>
+      candidate.events?.some((event) => event.name === "assistant.compaction"),
+    );
+    expect(span).toBeDefined();
+    const compaction = span?.events?.find((event) => event.name === "assistant.compaction");
+    const compactionAttr = (key: string) => compaction?.attributes?.find((entry) => entry.key === key)?.value;
+    expect(Number(compactionAttr("assistant.compaction.before_tokens")?.intValue)).toBe(1_000);
+    expect(Number(compactionAttr("assistant.compaction.covered_turns")?.intValue)).toBe(4);
+    expect(compactionAttr("assistant.compaction.model")?.stringValue).toBe("small-model");
+    const archive = span?.events?.find((event) => event.name === "assistant.archive");
+    expect(archive?.attributes?.find((entry) => entry.key === "assistant.archive.archived_turns")?.value.intValue).toBe(3);
+
+    const metrics = JSON.stringify(otlp.metrics);
+    expect(metrics).toContain("assistant.compactions");
+    expect(metrics).toContain("assistant.compaction.duration");
+    expect(metrics).toContain("assistant.compaction.turns");
+    expect(metrics).toContain("assistant.archives");
   });
 });

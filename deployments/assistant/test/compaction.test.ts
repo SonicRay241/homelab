@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import type { Message } from "@mariozechner/pi-ai";
 import type { AssistantConfig } from "../src/config.ts";
-import { compactMessages, compactionTokenThreshold, splitUnits } from "../src/compaction.ts";
+import { COMPACTION_PREFIX, compactMessages, compactionTokenThreshold, splitUnits } from "../src/compaction.ts";
 
 const user = (text: string, timestamp = 0): Message => ({ role: "user", content: text, timestamp });
 
@@ -42,7 +42,10 @@ function config(overrides: Partial<AssistantConfig> = {}): AssistantConfig {
     vision: false,
     maxInputTokens: 0,
     compactionThreshold: 0.75,
+    autoCompact: true,
     compactionKeepTurns: 2,
+    compactionModel: "",
+    rawLogTurns: 250,
     memoryLimits: { memory: 2_200, user: 1_375 },
     basedir: "/tmp",
     agentsDir: "/tmp/agents",
@@ -86,22 +89,86 @@ describe("splitUnits", () => {
 });
 
 describe("compactMessages", () => {
-  it("summarizes older units and keeps the recent tail", async () => {
+  it("summarizes older turns, keeps the recent tail, and reports a new entry", async () => {
     const result = await compactMessages({
       systemPrompt: "",
       messages: history,
       tools: [],
       keepTurns: 2,
       thresholdTokens: 1,
+      autoCompact: true,
       summarizer: async () => "SUMMARY",
     });
     expect(result.compacted).toBe(true);
     expect(result.droppedMessages).toBe(4);
+    expect(result.coveredTurns).toBe(2);
     expect(result.messages).toHaveLength(5);
     expect(result.messages[0]?.role).toBe("user");
+    expect(String(result.messages[0]?.content)).toContain(COMPACTION_PREFIX);
     expect(String(result.messages[0]?.content)).toContain("SUMMARY");
     expect(result.messages.slice(1)).toEqual(history.slice(-4));
     expect(result.afterTokens).toBeLessThan(result.beforeTokens);
+    expect(result.entry).toMatchObject({ summary: "SUMMARY", coveredTurns: 2, keepTurns: 2, summarizedMessages: 4 });
+  });
+
+  it("reuses a stored summary without calling the summarizer", async () => {
+    let calls = 0;
+    const result = await compactMessages({
+      systemPrompt: "",
+      messages: history,
+      tools: [],
+      keepTurns: 2,
+      thresholdTokens: 1_000_000,
+      autoCompact: true,
+      previous: { summary: "OLD", coveredTurns: 2 },
+      summarizer: async () => {
+        calls++;
+        return "NEW";
+      },
+    });
+    expect(calls).toBe(0);
+    expect(result.compacted).toBe(true);
+    expect(result.entry).toBeUndefined();
+    expect(result.messages).toHaveLength(5);
+    expect(String(result.messages[0]?.content)).toContain("OLD");
+    expect(result.messages.slice(1)).toEqual(history.slice(-4));
+  });
+
+  it("folds the previous summary and newer turns into one cumulative entry", async () => {
+    let sent = "";
+    const result = await compactMessages({
+      systemPrompt: "",
+      messages: history,
+      tools: [],
+      keepTurns: 2,
+      thresholdTokens: 1,
+      autoCompact: true,
+      previous: { summary: "PREVIOUS", coveredTurns: 1 },
+      summarizer: async (transcript) => {
+        sent = transcript;
+        return "CUMULATIVE";
+      },
+    });
+    expect(sent).toContain("PREVIOUS");
+    expect(sent).toContain("u2");
+    expect(result.coveredTurns).toBe(2);
+    expect(result.entry).toMatchObject({ summary: "CUMULATIVE", coveredTurns: 2 });
+    expect(String(result.messages[0]?.content)).toContain("CUMULATIVE");
+  });
+
+  it("ignores a stored summary that covers more turns than the client replayed", async () => {
+    const result = await compactMessages({
+      systemPrompt: "",
+      messages: [user("u1"), assistant("a1")],
+      tools: [],
+      keepTurns: 1,
+      thresholdTokens: 1_000_000,
+      autoCompact: true,
+      previous: { summary: "OLD", coveredTurns: 9 },
+      summarizer: async () => "NEW",
+    });
+    expect(result.compacted).toBe(false);
+    expect(result.messages).toEqual([user("u1"), assistant("a1")]);
   });
 
   it("falls back to a deterministic digest when the summarizer fails", async () => {
@@ -111,21 +178,37 @@ describe("compactMessages", () => {
       tools: [],
       keepTurns: 1,
       thresholdTokens: 1,
+      autoCompact: true,
       summarizer: async () => {
         throw new Error("model down");
       },
     });
     expect(result.compacted).toBe(true);
+    expect(result.entry).toBeDefined();
     expect(String(result.messages[0]?.content)).toContain("u1");
   });
 
-  it("leaves the transcript alone when under threshold or disabled", async () => {
+  it("leaves the transcript alone when auto-compact is off or under threshold", async () => {
+    const off = await compactMessages({
+      systemPrompt: "",
+      messages: history,
+      tools: [],
+      keepTurns: 2,
+      thresholdTokens: 1,
+      autoCompact: false,
+      summarizer: async () => "SUMMARY",
+    });
+    expect(off.compacted).toBe(false);
+    expect(off.messages).toBe(history);
+    expect(off.entry).toBeUndefined();
+
     const under = await compactMessages({
       systemPrompt: "",
       messages: history,
       tools: [],
       keepTurns: 2,
       thresholdTokens: 1_000_000,
+      autoCompact: true,
       summarizer: async () => "SUMMARY",
     });
     expect(under.compacted).toBe(false);
@@ -137,9 +220,26 @@ describe("compactMessages", () => {
       tools: [],
       keepTurns: 2,
       thresholdTokens: 0,
+      autoCompact: true,
       summarizer: async () => "SUMMARY",
     });
     expect(disabled.compacted).toBe(false);
+  });
+
+  it("forces a standalone compaction even for one turn", async () => {
+    const result = await compactMessages({
+      systemPrompt: "",
+      messages: [user("only")],
+      tools: [],
+      keepTurns: 5,
+      thresholdTokens: 1,
+      autoCompact: true,
+      force: true,
+      summarizer: async () => "FORCED",
+    });
+    expect(result.entry).toMatchObject({ summary: "FORCED", coveredTurns: 1, keepTurns: 0 });
+    expect(result.messages).toHaveLength(1);
+    expect(String(result.messages[0]?.content)).toContain("FORCED");
   });
 
   it("does not compact when there are not enough turns", async () => {
@@ -149,9 +249,11 @@ describe("compactMessages", () => {
       tools: [],
       keepTurns: 2,
       thresholdTokens: 1,
+      autoCompact: true,
       summarizer: async () => "SUMMARY",
     });
     expect(result.compacted).toBe(false);
+    expect(result.entry).toBeUndefined();
   });
 });
 

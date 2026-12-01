@@ -20,7 +20,12 @@ const CONFIG_EXAMPLE = `# Optional per-agent overrides. Everything unset comes f
 # vision: false
 # maxInputTokens: 100000
 # compactionThreshold: 0.75
-# compactionKeepTurns: 6
+# autoCompact: true
+# compactionKeepTurns: 5
+# Summarizer model; empty uses the chat model.
+# compactionModel: ""
+# Raw turns kept for lookups before archiving to a document; 0 disables.
+# rawLogTurns: 250
 # Character budgets for MEMORY.md and USER.md.
 # memoryLimit: 2200
 # userLimit: 1375
@@ -48,7 +53,10 @@ const SET_KEYS = new Set([
   "vision",
   "maxInputTokens",
   "compactionThreshold",
+  "autoCompact",
   "compactionKeepTurns",
+  "compactionModel",
+  "rawLogTurns",
   "memoryLimit",
   "userLimit",
   "allowedUsers",
@@ -112,8 +120,8 @@ function parseValue(key: string, raw: string): string | number | boolean | strin
       .filter(Boolean)
       .map(validateUser);
   }
-  if (key === "vision") {
-    if (raw !== "true" && raw !== "false") throw new Error("vision must be true or false");
+  if (key === "vision" || key === "autoCompact") {
+    if (raw !== "true" && raw !== "false") throw new Error(`${key} must be true or false`);
     return raw === "true";
   }
   if (key === "maxInputTokens") {
@@ -124,6 +132,11 @@ function parseValue(key: string, raw: string): string | number | boolean | strin
   if (key === "compactionKeepTurns") {
     const value = Number(raw);
     if (!Number.isInteger(value) || value < 1) throw new Error("compactionKeepTurns must be a positive integer");
+    return value;
+  }
+  if (key === "rawLogTurns") {
+    const value = Number(raw);
+    if (!Number.isInteger(value) || value < 0) throw new Error("rawLogTurns must be a non-negative integer");
     return value;
   }
   if (key === "memoryLimit" || key === "userLimit") {
