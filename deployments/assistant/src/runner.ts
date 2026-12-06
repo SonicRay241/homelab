@@ -835,7 +835,7 @@ export async function runResponse(options: RunOptions): Promise<Record<string, u
         responseId: id,
         conversationId: conversationId ?? id,
         start: deltaStart,
-        previousResponseId: conversation?.forkFrom ? null : normalized.previousResponseId,
+        previousResponseId: normalized.previousResponseId ?? null,
         userHash,
         agentId: config.agentId,
         createdAt: Date.now(),

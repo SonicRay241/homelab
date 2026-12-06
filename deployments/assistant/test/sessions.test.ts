@@ -420,7 +420,8 @@ describe("SessionStore", () => {
     store.save({
       responseId: "resp_3",
       conversationId: "resp_3",
-      previousResponseId: null,
+      previousResponseId: "resp_1",
+      start: 0,
       userHash: "user-a",
       agentId: "default",
       createdAt: 300,
@@ -429,7 +430,8 @@ describe("SessionStore", () => {
       response: { id: "resp_3" },
     });
     expect(store.get("resp_3", "user-a")?.conversationId).toBe("resp_3");
-    expect(store.get("resp_3", "user-a")?.messages).toEqual(branch);
+    // Branching writes checkpoint 1, so the transcript carries only this branch.
+    expect(store.get("resp_3", "user-a")?.messages).toEqual([...turn1, user("other"), assistant([text("branch")])]);
 
     const next = [...branch, user("next"), assistant([text("n")])];
     expect(
