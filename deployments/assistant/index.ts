@@ -362,19 +362,25 @@ async function handleRequest(request: Request, url: URL, requestTelemetry: Reque
     const decoded = convertInput(parsed.input, new Map(), (encrypted) =>
       decodeCompactionItem(encrypted, agent.config.apiKey),
     );
-    if (!decoded.messages.length) return apiError("input is required", 400, "invalid_request");
+    const messages =
+      previous && !decoded.compaction ? [...previous.messages, ...decoded.messages] : decoded.messages;
+    if (!messages.length) return apiError("input is required", 400, "invalid_request");
+    const stored =
+      previous && !decoded.compaction ? sessionStore.latestCompaction(previous.conversationId, userHash) : null;
 
     const summaryModel = summarizerModel(agent.model, agent.config.compactionModel);
     const started = performance.now();
     try {
       const result = await compactMessages({
-        systemPrompt: typeof parsed.instructions === "string" ? parsed.instructions : "",
-        messages: decoded.messages,
+        systemPrompt:
+          typeof parsed.instructions === "string" ? parsed.instructions : (previous?.systemPrompt ?? ""),
+        messages,
         tools: [],
         keepTurns: agent.config.compactionKeepTurns,
         thresholdTokens: 1,
         autoCompact: true,
         force: true,
+        previous: stored ? { summary: stored.summary, coveredTurns: stored.coveredTurns } : null,
         summarizer: createLlmSummarizer(summaryModel, agent.config.apiKey),
       });
       if (!result.entry) return apiError("input is too short to compact", 400, "invalid_request");
@@ -391,17 +397,18 @@ async function handleRequest(request: Request, url: URL, requestTelemetry: Reque
         model: summaryModel.id,
       });
 
+      const createdAt = Date.now();
       const saved = previous
         ? sessionStore.saveCompaction({
             conversationId: previous.conversationId,
             userHash,
             agentId: agent.id,
-            createdAt: Date.now(),
+            createdAt,
             ...result.entry,
           })
         : undefined;
       const itemId = saved?.id ?? `cmp_${randomUUID().replaceAll("-", "")}`;
-      const createdAt = Math.floor(Date.now() / 1_000);
+      const created_at = Math.floor(createdAt / 1_000);
       const encrypted = encodeCompactionItem(
         {
           summary: result.entry.summary,
@@ -420,7 +427,7 @@ async function handleRequest(request: Request, url: URL, requestTelemetry: Reque
       return json(
         compactedResponseShape({
           id: `resp_${randomUUID().replaceAll("-", "")}`,
-          createdAt,
+          createdAt: created_at,
           output: [compactionItem(itemId, encrypted), ...tail],
           usage: {
             input_tokens: result.beforeTokens,

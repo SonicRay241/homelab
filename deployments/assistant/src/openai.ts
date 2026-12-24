@@ -338,6 +338,10 @@ export function compactionItem(id: string, encryptedContent: string): Record<str
   return { id, type: "compaction", encrypted_content: encryptedContent };
 }
 
+export function outputCompactionItem(id: string, encryptedContent: string): OutputItem {
+  return { id, type: "compaction", encrypted_content: encryptedContent };
+}
+
 export function compactedResponseShape(options: {
   id: string;
   createdAt: number;
@@ -363,14 +367,15 @@ export interface RunUsage {
 
 export interface OutputItem {
   id: string;
-  type: "message" | "function_call" | "reasoning";
-  status: "completed";
+  type: "message" | "function_call" | "reasoning" | "compaction";
+  status?: "completed";
   role?: "assistant";
   content?: { type: "output_text"; text: string; annotations: unknown[] }[];
   summary?: { type: "summary_text"; text: string }[];
   call_id?: string;
   name?: string;
   arguments?: string;
+  encrypted_content?: string;
 }
 
 export function outputReasoningItem(id: string, text: string): OutputItem {

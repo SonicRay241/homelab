@@ -43,6 +43,8 @@ export interface CompactionResult {
   entry?: CompactionEntry;
   beforeTokens: number;
   afterTokens: number;
+  /** Summary text in `messages` when `compacted` is true. */
+  summary?: string;
   /** True when a stored or new summary is part of `messages`. */
   compacted: boolean;
   droppedMessages: number;
@@ -148,16 +150,16 @@ export async function compactMessages(options: CompactOptions): Promise<Compacti
   }
 
   const previous = options.previous;
-  const covered =
-    previous && previous.coveredTurns > 0 && previous.coveredTurns <= units.length
-      ? previous.coveredTurns
-      : 0;
-  let messages =
-    previous && covered > 0
-      ? [compactionMessage(previous.summary), ...units.slice(covered).flat()]
-      : options.messages;
+  // `coveredTurns` may be 0 after archived turns were pruned from the log: the summary
+  // still describes that archived prefix, so it stays ahead of every remaining unit.
+  const reusable = !!previous && previous.coveredTurns >= 0 && previous.coveredTurns <= units.length;
+  const covered = reusable ? previous.coveredTurns : 0;
+  let messages = reusable
+    ? [compactionMessage(previous.summary), ...units.slice(covered).flat()]
+    : options.messages;
   let coveredTurns = covered;
-  let compacted = covered > 0;
+  let compacted = reusable;
+  let summaryText = reusable ? previous.summary : "";
   let afterTokens = estimateInputTokens(options.systemPrompt, messages, options.tools);
 
   const result = (entry?: CompactionEntry, droppedMessages = 0): CompactionResult => ({
@@ -165,6 +167,7 @@ export async function compactMessages(options: CompactOptions): Promise<Compacti
     ...(entry ? { entry } : {}),
     beforeTokens,
     afterTokens,
+    ...(compacted && summaryText ? { summary: summaryText } : {}),
     compacted,
     droppedMessages,
     coveredTurns,
@@ -207,6 +210,7 @@ export async function compactMessages(options: CompactOptions): Promise<Compacti
   afterTokens = nextTokens;
   coveredTurns = cutoff;
   compacted = true;
+  summaryText = summary;
   return result(
     {
       summary,

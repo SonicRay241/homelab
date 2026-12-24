@@ -577,6 +577,61 @@ describe("request-level compaction", () => {
   });
 });
 
+describe("server-side compaction item", () => {
+  it("returns an encrypted compaction item that replays into the next request", async () => {
+    const { config, sessions, handoffs } = await setup();
+    config.contextWindow = 1_000_000;
+    config.compactionThreshold = 0;
+    config.compactionKeepTurns = 1;
+    const longText = (text: string) => `${text} ${"x".repeat(2_000)}`;
+    const input = [
+      { type: "message", role: "user", content: longText("u1") },
+      { type: "message", role: "assistant", content: [{ type: "output_text", text: "a1" }] },
+      { type: "message", role: "user", content: longText("u2") },
+      { type: "message", role: "assistant", content: [{ type: "output_text", text: "a2" }] },
+      { type: "message", role: "user", content: longText("u3") },
+    ];
+    const first = await runResponse({
+      config,
+      model,
+      requestedModel: "default",
+      userId: "alice",
+      userHash: "hash",
+      sessionStore: sessions,
+      handoffStore: handoffs,
+      agentIds: ["default"],
+      knownUsers: [],
+      mcpTools: [],
+      trace: "no",
+      replay: true,
+      body: { input, context_management: [{ type: "compaction", compact_threshold: 250 }] },
+    });
+    const output = first.output as Record<string, unknown>[];
+    const item = output.find((entry) => entry.type === "compaction");
+    expect(item).toBeDefined();
+    expect(typeof item?.encrypted_content).toBe("string");
+
+    const replay = await runResponse({
+      config,
+      model,
+      requestedModel: "default",
+      userId: "alice",
+      userHash: "hash",
+      sessionStore: sessions,
+      handoffStore: handoffs,
+      agentIds: ["default"],
+      knownUsers: [],
+      mcpTools: [],
+      trace: "no",
+      body: { input: [...output, { type: "message", role: "user", content: "and now?" }] },
+    });
+    const sent = captured.at(-1)?.messages as Record<string, unknown>[];
+    expect(String(sent[1]?.content)).toContain(COMPACTION_PREFIX);
+    expect(String(sent[1]?.content)).toContain("SUMMARY");
+    expect(replay.id).toBeTruthy();
+  });
+});
+
 describe("raw log retention", () => {
   it("archives summarized turns and keeps the recent raw transcript", async () => {
     const { config, sessions, handoffs } = await setup();

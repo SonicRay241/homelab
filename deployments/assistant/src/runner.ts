@@ -22,6 +22,7 @@ import {
   compactionTokenThreshold,
   createLlmSummarizer,
   decodeCompactionItem,
+  encodeCompactionItem,
   splitUnits,
   summarizerModel,
 } from "./compaction.ts";
@@ -51,6 +52,7 @@ import {
   collectToolNames,
   convertInput,
   extractClientTools,
+  outputCompactionItem,
   outputFunctionCallItem,
   outputReasoningItem,
   outputTextItem,
@@ -310,8 +312,16 @@ export class ResponseEmitter {
       clientToolNames: Set<string>;
       trace: TraceMode;
       sse?: SseSink;
+      /** Encrypted compaction item emitted first for `context_management` requests. */
+      compactionItem?: { id: string; encrypted: string };
     },
-  ) {}
+  ) {
+    if (options.compactionItem) {
+      this.output.push(
+        outputCompactionItem(options.compactionItem.id, options.compactionItem.encrypted),
+      );
+    }
+  }
 
   private get sse(): SseSink | undefined {
     return this.options.sse;
@@ -344,6 +354,10 @@ export class ResponseEmitter {
   start(): void {
     this.sse?.send("response.created", { response: this.response("in_progress") });
     this.sse?.send("response.in_progress", { response: this.response("in_progress") });
+    for (const [index, item] of this.output.entries()) {
+      this.sse?.send("response.output_item.added", { output_index: index, item });
+      this.sse?.send("response.output_item.done", { output_index: index, item });
+    }
   }
 
   private ensureMessageItem(): { id: string; text: string; index: number } {
@@ -696,9 +710,12 @@ export async function runResponse(options: RunOptions): Promise<Record<string, u
       });
     }
   }
+  // A replayed compaction item already sits at the head of converted.messages;
+  // its coveredTurns count the original conversation, not the remaining tail.
   const previousCompaction =
     converted.compaction || !conversationId ? null : sessionStore.latestCompaction(conversationId, userHash);
 
+  const requestThreshold = requestCompactionThreshold(body);
   const compactionStarted = performance.now();
   const summaryModel = summarizerModel(model, config.compactionModel);
   const compaction = await compactMessages({
@@ -706,8 +723,9 @@ export async function runResponse(options: RunOptions): Promise<Record<string, u
     messages: effectiveContext,
     tools,
     keepTurns: config.compactionKeepTurns,
-    thresholdTokens: requestCompactionThreshold(body) ?? compactionTokenThreshold(config),
-    autoCompact: config.autoCompact,
+    thresholdTokens: requestThreshold ?? compactionTokenThreshold(config),
+    // An explicit `context_management` request compacts even when the agent default is off.
+    autoCompact: config.autoCompact || requestThreshold !== undefined,
     previous: previousCompaction
       ? { summary: previousCompaction.summary, coveredTurns: previousCompaction.coveredTurns }
       : null,
@@ -731,15 +749,37 @@ export async function runResponse(options: RunOptions): Promise<Record<string, u
       model: summaryModel.id,
     });
   }
-  if (normalized.store && compaction.entry) {
-    sessionStore.saveCompaction({
-      conversationId: conversationId ?? id,
-      userHash,
-      agentId: config.agentId,
-      createdAt: Date.now(),
-      ...compaction.entry,
-    });
-  }
+  const savedCompaction =
+    normalized.store && compaction.entry
+      ? sessionStore.saveCompaction({
+          conversationId: conversationId ?? id,
+          userHash,
+          agentId: config.agentId,
+          createdAt: Date.now(),
+          ...compaction.entry,
+        })
+      : undefined;
+  // Server-side compaction (`context_management`) returns the item in the response
+  // so stateless clients replay it like the hosted API.
+  const emittedCompaction =
+    requestThreshold !== undefined && compaction.entry?.summary
+      ? {
+          id: savedCompaction?.id ?? newId("cmp"),
+          encrypted: encodeCompactionItem(
+            {
+              summary: compaction.entry.summary,
+              coveredTurns: compaction.entry.coveredTurns,
+              keepTurns: config.compactionKeepTurns,
+              createdAt: Date.now(),
+              beforeTokens: compaction.beforeTokens,
+              afterTokens: compaction.afterTokens,
+              ...(savedCompaction ? { id: savedCompaction.id } : {}),
+              ...(conversationId ? { conversationId } : {}),
+            },
+            config.apiKey,
+          ),
+        }
+      : undefined;
   // The whole effective context is initial state; `prompt([])` runs the model
   // without replaying those messages as events. Passing them to `prompt()` made
   // pi emit `message_end` for replayed assistant turns, re-sending old tool calls.
@@ -770,6 +810,7 @@ export async function runResponse(options: RunOptions): Promise<Record<string, u
     clientToolNames,
     trace: options.trace,
     sse: options.sse,
+    ...(emittedCompaction ? { compactionItem: emittedCompaction } : {}),
   });
 
   const agent = new Agent({

@@ -545,15 +545,16 @@ Each applied compaction is persisted in the `compaction` table as a new entry fo
 the summary, `covered_turns`, `keep_turns`, summarized message count, and token estimates. Later
 requests reuse the newest entry instead of re-summarizing; when the tail grows past the threshold
 again, the previous summary and the newly covered turns are folded into one cumulative entry. The
-raw transcript stays in `chat_log`, so search and replay are unaffected. Branching from a turn that
-already has a child starts a new conversation seeded from the fork point and carries the latest
-summary forward.
+raw transcript stays in `chat_log` until archival prunes it, so compaction alone leaves search and
+replay unaffected. Branching from a turn that already has a child starts a new conversation seeded
+from the fork point and carries the latest summary forward.
 
 Raw logs are bounded per conversation: once a conversation exceeds `rawLogTurns`, turns already
 covered by the latest compaction are rewritten into
-`<workspace>/documents/<conversation-id>.md` and removed from `chat_log`. The summary still covers
-them, the raw tail stays verbatim, and replay offsets account for the archived prefix. The archive
-path is recorded on the `conversation` row; `server_read` can load it from the workspace.
+`<workspace>/documents/<conversation-id>.md` and removed from `chat_log`. `server_session_search`
+then no longer surfaces those turns; they survive only in the markdown document. The summary still
+covers them, the raw tail stays verbatim, and replay offsets account for the archived prefix. The
+archive path is recorded on the `conversation` row; `server_read` can load it from the workspace.
 
 Compaction emits an `assistant.compaction` span event plus `assistant.compactions`,
 `assistant.compaction.duration`, and `assistant.compaction.turns` metrics; archival emits

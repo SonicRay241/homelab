@@ -156,6 +156,23 @@ describe("compactMessages", () => {
     expect(String(result.messages[0]?.content)).toContain("CUMULATIVE");
   });
 
+  it("keeps the summary ahead of the remaining units after archived turns were pruned", async () => {
+    const result = await compactMessages({
+      systemPrompt: "",
+      messages: history,
+      tools: [],
+      keepTurns: 2,
+      thresholdTokens: 1_000_000,
+      autoCompact: true,
+      previous: { summary: "ARCHIVED", coveredTurns: 0 },
+      summarizer: async () => "NEW",
+    });
+    expect(result.compacted).toBe(true);
+    expect(result.summary).toBe("ARCHIVED");
+    expect(String(result.messages[0]?.content)).toContain("ARCHIVED");
+    expect(result.messages.slice(1)).toEqual(history);
+  });
+
   it("ignores a stored summary that covers more turns than the client replayed", async () => {
     const result = await compactMessages({
       systemPrompt: "",
