@@ -153,6 +153,16 @@ function numberField(value: unknown, fallback: number): number {
   return typeof value === "number" && Number.isFinite(value) ? value : fallback;
 }
 
+/**
+ * OpenAI explicit compaction: a trailing `{"type":"compaction_trigger"}` input item
+ * asks for a summary now, returning a single compaction item instead of a model turn.
+ */
+export function hasCompactionTrigger(body: Record<string, unknown>): boolean {
+  const input = body.input;
+  if (!Array.isArray(input)) return false;
+  return input.some((item) => isRecord(item) && item.type === "compaction_trigger");
+}
+
 /** OpenAI server-side compaction: `context_management: [{type:"compaction", compact_threshold}]`. */
 function requestCompactionThreshold(body: Record<string, unknown>): number | undefined {
   if (!Array.isArray(body.context_management)) return undefined;
@@ -716,20 +726,27 @@ export async function runResponse(options: RunOptions): Promise<Record<string, u
     converted.compaction || !conversationId ? null : sessionStore.latestCompaction(conversationId, userHash);
 
   const requestThreshold = requestCompactionThreshold(body);
+  const triggered = hasCompactionTrigger(body);
+  const explicitCompaction = triggered || requestThreshold !== undefined;
   const compactionStarted = performance.now();
   const summaryModel = summarizerModel(model, config.compactionModel);
+  const summarizer = createLlmSummarizer(summaryModel, config.apiKey);
+  const previousState = previousCompaction
+    ? { summary: previousCompaction.summary, coveredTurns: previousCompaction.coveredTurns }
+    : null;
   const compaction = await compactMessages({
     systemPrompt,
     messages: effectiveContext,
     tools,
-    keepTurns: config.compactionKeepTurns,
-    thresholdTokens: requestThreshold ?? compactionTokenThreshold(config),
-    // An explicit `context_management` request compacts even when the agent default is off.
-    autoCompact: config.autoCompact || requestThreshold !== undefined,
-    previous: previousCompaction
-      ? { summary: previousCompaction.summary, coveredTurns: previousCompaction.coveredTurns }
-      : null,
-    summarizer: createLlmSummarizer(summaryModel, config.apiKey),
+    // A triggered compaction folds everything into the summary; the client keeps its
+    // own recent user messages verbatim around the returned compaction item.
+    keepTurns: triggered ? 0 : config.compactionKeepTurns,
+    thresholdTokens: triggered ? 1 : (requestThreshold ?? compactionTokenThreshold(config)),
+    // Explicit compaction requests compact even when the agent default is off.
+    autoCompact: config.autoCompact || explicitCompaction,
+    force: triggered,
+    previous: previousState,
+    summarizer,
   });
   if (compaction.compacted) {
     console.log(
@@ -759,10 +776,10 @@ export async function runResponse(options: RunOptions): Promise<Record<string, u
           ...compaction.entry,
         })
       : undefined;
-  // Server-side compaction (`context_management`) returns the item in the response
-  // so stateless clients replay it like the hosted API.
+  // Server-side (`context_management`) and triggered compaction return the item in
+  // the response so clients replay it like the hosted API.
   const emittedCompaction =
-    requestThreshold !== undefined && compaction.entry?.summary
+    explicitCompaction && compaction.entry?.summary
       ? {
           id: savedCompaction?.id ?? newId("cmp"),
           encrypted: encodeCompactionItem(
@@ -785,14 +802,6 @@ export async function runResponse(options: RunOptions): Promise<Record<string, u
   // pi emit `message_end` for replayed assistant turns, re-sending old tool calls.
   const initialMessages = compaction.messages;
 
-  if (config.maxInputTokens > 0 && compaction.afterTokens > config.maxInputTokens) {
-    throw new RequestError(
-      `Estimated input is ${compaction.afterTokens} tokens, over the configured limit of ${config.maxInputTokens}`,
-      400,
-      "context_length_exceeded",
-    );
-  }
-
   const emitter = new ResponseEmitter({
     id,
     model: normalized.requestedModel,
@@ -812,6 +821,23 @@ export async function runResponse(options: RunOptions): Promise<Record<string, u
     sse: options.sse,
     ...(emittedCompaction ? { compactionItem: emittedCompaction } : {}),
   });
+
+  if (triggered) {
+    if (!emittedCompaction) throw new RequestError("input is too short to compact");
+    emitter.usage.inputTokens = compaction.beforeTokens;
+    emitter.usage.outputTokens = Math.ceil((compaction.entry?.summary.length ?? 0) / 4);
+    emitter.usage.totalTokens = emitter.usage.inputTokens + emitter.usage.outputTokens;
+    emitter.start();
+    return emitter.complete();
+  }
+
+  if (config.maxInputTokens > 0 && compaction.afterTokens > config.maxInputTokens) {
+    throw new RequestError(
+      `Estimated input is ${compaction.afterTokens} tokens, over the configured limit of ${config.maxInputTokens}`,
+      400,
+      "context_length_exceeded",
+    );
+  }
 
   const agent = new Agent({
     initialState: {

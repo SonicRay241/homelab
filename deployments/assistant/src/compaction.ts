@@ -4,7 +4,8 @@ import type { AssistantConfig } from "./config.ts";
 import { estimateInputTokens } from "./tokens.ts";
 
 export const COMPACTION_PREFIX = "[CONTEXT COMPACTION — REFERENCE ONLY]";
-const SUMMARY_MAX_TOKENS = 1_200;
+// Reasoning models spend part of this budget on thinking; 1200 left no room for text.
+const SUMMARY_MAX_TOKENS = 4_000;
 const MAX_SUMMARY_INPUT_CHARS = 120_000;
 const FALLBACK_SUMMARY_CHARS = 8_000;
 
@@ -191,7 +192,8 @@ export async function compactMessages(options: CompactOptions): Promise<Compacti
           .join("\n\n"),
       )
     ).trim();
-  } catch {
+  } catch (error) {
+    console.error(`[compaction] summarizer failed: ${error instanceof Error ? error.message : String(error)}`);
     summary = "";
   }
   if (!summary) {
@@ -241,6 +243,7 @@ export function createLlmSummarizer(model: Model<"openai-completions">, apiKey: 
     if (result.stopReason === "error" || result.stopReason === "aborted") {
       throw new Error(result.errorMessage || "summary model failed");
     }
+    // A truncated summary is still better than the raw fallback digest.
     const text = result.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n").trim();
     if (!text) throw new Error("summary model returned no text");
     return text;

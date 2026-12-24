@@ -632,6 +632,72 @@ describe("server-side compaction item", () => {
   });
 });
 
+describe("explicit compaction trigger", () => {
+  it("returns only a compaction item for a trailing compaction_trigger", async () => {
+    const { config, sessions, handoffs } = await setup();
+    config.contextWindow = 1_000_000;
+    config.compactionThreshold = 0;
+    config.compactionKeepTurns = 2;
+    const longText = (text: string) => `${text} ${"x".repeat(2_000)}`;
+    const response = await runResponse({
+      config,
+      model,
+      requestedModel: "default",
+      userId: "alice",
+      userHash: "hash",
+      sessionStore: sessions,
+      handoffStore: handoffs,
+      agentIds: ["default"],
+      knownUsers: [],
+      mcpTools: [],
+      trace: "no",
+      body: {
+        stream: true,
+        store: false,
+        input: [
+          { type: "message", role: "user", content: longText("u1") },
+          { type: "message", role: "assistant", content: [{ type: "output_text", text: "a1" }] },
+          { type: "message", role: "user", content: longText("u2") },
+          { type: "compaction_trigger" },
+        ],
+      },
+    });
+    const output = response.output as Record<string, unknown>[];
+    expect(output.map((item) => item.type)).toEqual(["compaction"]);
+    expect(typeof output[0]?.encrypted_content).toBe("string");
+    const sent = captured.at(-1)?.messages as Record<string, unknown>[];
+    expect(JSON.stringify(sent)).toContain("compress conversation context");
+  });
+
+  it("compacts even when auto-compaction is disabled", async () => {
+    const { config, sessions, handoffs } = await setup();
+    config.autoCompact = false;
+    config.compactionThreshold = 0;
+    const response = await runResponse({
+      config,
+      model,
+      requestedModel: "default",
+      userId: "alice",
+      userHash: "hash",
+      sessionStore: sessions,
+      handoffStore: handoffs,
+      agentIds: ["default"],
+      knownUsers: [],
+      mcpTools: [],
+      trace: "no",
+      body: {
+        store: false,
+        input: [
+          { type: "message", role: "user", content: "u1" },
+          { type: "compaction_trigger" },
+        ],
+      },
+    });
+    const output = response.output as Record<string, unknown>[];
+    expect(output.map((item) => item.type)).toEqual(["compaction"]);
+  });
+});
+
 describe("raw log retention", () => {
   it("archives summarized turns and keeps the recent raw transcript", async () => {
     const { config, sessions, handoffs } = await setup();
