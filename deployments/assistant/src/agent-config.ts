@@ -15,6 +15,7 @@ const ALLOWED_KEYS = new Set([
   "apiKey",
   "model",
   "vision",
+  "maxTokens",
   "maxInputTokens",
   "compactionThreshold",
   "compactionKeepTurns",
@@ -31,6 +32,8 @@ export interface AgentOverrides {
   apiKey?: string;
   model?: string;
   vision?: boolean;
+  /** Output token cap declared to the backend model; per-agent default per response. */
+  maxTokens?: number;
   maxInputTokens?: number;
   compactionThreshold?: number;
   compactionKeepTurns?: number;
@@ -120,6 +123,7 @@ export function loadAgentOverrides(agentDir: string): AgentOverrides {
   if ("apiKey" in parsed) overrides.apiKey = stringValue(parsed.apiKey, "apiKey", file);
   if ("model" in parsed) overrides.model = stringValue(parsed.model, "model", file);
   if ("vision" in parsed) overrides.vision = booleanValue(parsed.vision, "vision", file);
+  if ("maxTokens" in parsed) overrides.maxTokens = positiveInteger(parsed.maxTokens, "maxTokens", file);
   if ("maxInputTokens" in parsed) {
     const value = parsed.maxInputTokens;
     if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
@@ -167,6 +171,7 @@ export function applyAgentOverrides(config: AssistantConfig, overrides: AgentOve
     apiKey: overrides.apiKey ?? config.apiKey,
     modelId,
     vision: overrides.vision ?? config.vision,
+    maxTokens: overrides.maxTokens ?? config.maxTokens,
     maxInputTokens: overrides.maxInputTokens ?? config.maxInputTokens,
     compactionThreshold: overrides.compactionThreshold ?? config.compactionThreshold,
     compactionKeepTurns: overrides.compactionKeepTurns ?? config.compactionKeepTurns,

@@ -43,6 +43,8 @@ describe("agent CLI", () => {
     expect(created.out).toContain("created research");
     expect(await readFile(join(agentDir, "mcp.example.json"), "utf8")).toContain("mcpServers");
 
+    expect((await cli(["set", "research", "maxTokens", "16384"], base)).code).toBe(0);
+    expect((await cli(["set", "research", "maxTokens", "0"], base)).code).toBe(1);
     expect((await cli(["set", "research", "maxInputTokens", "1234"], base)).code).toBe(0);
     expect((await cli(["set", "research", "compactionThreshold", "0.5"], base)).code).toBe(0);
     expect((await cli(["set", "research", "apiKey", "super-secret"], base)).code).toBe(0);
@@ -59,6 +61,7 @@ describe("agent CLI", () => {
     const config = loadAgentOverrides(agentDir);
     expect(config).toMatchObject({
       model: "research:cloud",
+      maxTokens: 16_384,
       maxInputTokens: 1234,
       compactionThreshold: 0.5,
       allowedUsers: ["alice", "bob"],

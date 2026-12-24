@@ -114,6 +114,16 @@ allowedReasoningEfforts:
     );
   });
 
+  it("reads the output token cap", async () => {
+    expect(loadAgentOverrides(await agentDir("maxTokens: 16384\n"))).toEqual({ maxTokens: 16384 });
+  });
+
+  it("rejects invalid maxTokens values", async () => {
+    for (const yaml of ["maxTokens: 0\n", "maxTokens: -1\n", "maxTokens: 1.5\n", 'maxTokens: "100"\n']) {
+      await expect(async () => loadAgentOverrides(await agentDir(yaml))).toThrow("positive integer");
+    }
+  });
+
   it("reads the vision flag", async () => {
     expect(loadAgentOverrides(await agentDir("vision: true\n"))).toEqual({ vision: true });
     expect(loadAgentOverrides(await agentDir("vision: false\n"))).toEqual({ vision: false });
@@ -202,6 +212,12 @@ describe("applyAgentOverrides", () => {
   it("overrides vision and keeps the base default otherwise", () => {
     expect(applyAgentOverrides(BASE, { vision: true }).vision).toBe(true);
     expect(applyAgentOverrides(BASE, {}).vision).toBe(false);
+  });
+
+  it("overrides the output token cap", () => {
+    const config = applyAgentOverrides(BASE, { maxTokens: 32_000 });
+    expect(config.maxTokens).toBe(32_000);
+    expect(BASE.maxTokens).toBe(8_192);
   });
 
   it("overrides the input token limit", () => {

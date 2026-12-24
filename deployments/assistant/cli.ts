@@ -18,6 +18,7 @@ const CONFIG_EXAMPLE = `# Optional per-agent overrides. Everything unset comes f
 # apiKey: sk-...
 # model: beam:cloud
 # vision: false
+# maxTokens: 8192
 # maxInputTokens: 100000
 # compactionThreshold: 0.75
 # compactionKeepTurns: 6
@@ -46,6 +47,7 @@ const SET_KEYS = new Set([
   "apiKey",
   "model",
   "vision",
+  "maxTokens",
   "maxInputTokens",
   "compactionThreshold",
   "compactionKeepTurns",
@@ -115,6 +117,11 @@ function parseValue(key: string, raw: string): string | number | boolean | strin
   if (key === "vision") {
     if (raw !== "true" && raw !== "false") throw new Error("vision must be true or false");
     return raw === "true";
+  }
+  if (key === "maxTokens") {
+    const value = Number(raw);
+    if (!Number.isInteger(value) || value < 1) throw new Error("maxTokens must be a positive integer");
+    return value;
   }
   if (key === "maxInputTokens") {
     const value = Number(raw);

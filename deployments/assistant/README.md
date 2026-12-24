@@ -98,6 +98,7 @@ apiUrl: https://other-backend.example/v1
 apiKey: sk-other-backend
 model: other:cloud
 vision: true
+maxTokens: 16384
 maxInputTokens: 100000
 compactionThreshold: 0.75
 compactionKeepTurns: 6
@@ -118,6 +119,9 @@ allowedReasoningEfforts:
 - Missing file or unset keys fall back to `.env`.
 - The file is read once at startup; restart to apply changes.
 - Unknown keys, non-string values, and empty values fail startup instead of being ignored.
+- `maxTokens` is a positive integer and sets the output cap declared on the agent's model (and
+  advertised as `max_output_tokens`); default `MAX_TOKENS` (`8192`). A request that sends its own
+  output cap still overrides it.
 - `maxInputTokens` is a non-negative integer; `0` disables the input check for that agent.
 - `vision` declares that the agent's model accepts image input (default `false`; no env switch).
   When `false`, images from clients or tools are dropped instead of being sent to the backend.
@@ -192,6 +196,7 @@ bun run cli list
 bun run cli path
 bun run cli new research --model research:cloud --allow alice
 bun run cli show research
+bun run cli set research maxTokens 16384
 bun run cli set research maxInputTokens 100000
 bun run cli set research apiKey sk-...
 bun run cli set research reasoningEffort high
@@ -231,7 +236,7 @@ BASEDIR/agent/
   working. Agent ids win if an id collides with an alias.
 - Agent directories are discovered at startup; restart after adding, removing, or renaming one.
 - Each agent applies its own `config.yaml` overrides (backend URL/key/model, `vision`,
-  `maxInputTokens`, `compactionThreshold`, `compactionKeepTurns`, `memoryLimit`, `userLimit`,
+  `maxTokens`, `maxInputTokens`, `compactionThreshold`, `compactionKeepTurns`, `memoryLimit`, `userLimit`,
   `allowedUsers`, `deniedUsers`), SOUL prompt, sessions, workspace, memory namespace, skill
   namespace, and `mcp.json` servers. Infisical, port, `BASEDIR`, and
   refresh settings remain process-wide.
