@@ -53,8 +53,14 @@ export interface AssistantConfig {
   maxInputTokens: number;
   /** Fraction of contextWindow that triggers automatic compaction; 0 disables it. */
   compactionThreshold: number;
+  /** Whether to compact automatically when the threshold is crossed. Per-agent overridable. */
+  autoCompact: boolean;
   /** Number of recent conversation units kept verbatim after compaction. */
   compactionKeepTurns: number;
+  /** Optional summarizer model id; empty uses the chat model. */
+  compactionModel: string;
+  /** Raw conversation turns retained for lookups before archiving to a document; 0 disables. */
+  rawLogTurns: number;
   /** Character budgets for MEMORY.md and USER.md. Per-agent `config.yaml` may override. */
   memoryLimits: MemoryLimits;
   /** Root for agent configs, memory, sessions, workspaces, and handoffs. */
@@ -236,7 +242,10 @@ export function loadConfig(): AssistantConfig {
     vision: false,
     maxInputTokens: nonNegativeIntEnv("MAX_INPUT_TOKENS", 0),
     compactionThreshold: ratioEnv("COMPACTION_THRESHOLD", 0.75),
-    compactionKeepTurns: Math.max(1, intEnv("COMPACTION_KEEP_TURNS", 6)),
+    autoCompact: process.env.AUTO_COMPACT?.trim() ? asBool(process.env.AUTO_COMPACT) : true,
+    compactionKeepTurns: Math.max(1, intEnv("COMPACTION_KEEP_TURNS", 5)),
+    compactionModel: process.env.COMPACTION_MODEL?.trim() || "",
+    rawLogTurns: nonNegativeIntEnv("RAW_LOG_TURNS", 250),
     memoryLimits: { ...DEFAULT_MEMORY_LIMITS },
     basedir,
     agentsDir,

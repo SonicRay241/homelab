@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Model } from "@mariozechner/pi-ai";
 import type { AssistantConfig } from "../src/config.ts";
+import { COMPACTION_PREFIX } from "../src/compaction.ts";
 import { HandoffStore } from "../src/handoffs.ts";
 import {
   ChatCompletionStream,
@@ -38,10 +39,14 @@ const backend = Bun.serve({
   port: 0,
   async fetch(req) {
     if (new URL(req.url).pathname !== "/v1/chat/completions") return new Response("not found", { status: 404 });
-    captured.push((await req.json()) as Record<string, unknown>);
+    const request = (await req.json()) as Record<string, unknown>;
+    captured.push(request);
     const usage = { prompt_tokens: 4, completion_tokens: 1, total_tokens: 5 };
     const parts: string[] = [];
-    if (backendMode === "tool") {
+    if (JSON.stringify(request).includes("compress conversation context")) {
+      parts.push(delta({ content: "SUMMARY" }));
+      parts.push(delta({}, "stop", usage));
+    } else if (backendMode === "tool") {
       parts.push(
         delta({
           tool_calls: [
@@ -111,7 +116,10 @@ async function setup(): Promise<{ config: AssistantConfig; sessions: SessionStor
     vision: false,
     maxInputTokens: 0,
     compactionThreshold: 1,
+    autoCompact: true,
     compactionKeepTurns: 6,
+    compactionModel: "",
+    rawLogTurns: 250,
     memoryLimits: { memory: 2_200, user: 1_375 },
     basedir: root,
     agentsDir: join(root, "agents"),
@@ -443,6 +451,258 @@ describe("reasoning streaming", () => {
     expect(text).toContain('"reasoning_content":"think "');
     expect(text).toContain('"reasoning_content":"more"');
     expect(text).toContain('"content":"answer"');
+  });
+});
+
+describe("persisted compaction", () => {
+  const longText = (text: string) => `${text} ${"x".repeat(2_000)}`;
+
+  it("creates one entry, then reuses it and keeps the last turn verbatim", async () => {
+    const { config, sessions, handoffs } = await setup();
+    config.contextWindow = 500;
+    config.compactionThreshold = 0.5;
+    config.compactionKeepTurns = 1;
+    config.autoCompact = true;
+
+    const baseMessages = [
+      { role: "user", content: longText("u1") },
+      { role: "assistant", content: "a1" },
+      { role: "user", content: longText("u2") },
+      { role: "assistant", content: "a2" },
+      { role: "user", content: longText("u3") },
+      { role: "assistant", content: "a3" },
+      { role: "user", content: longText("u4") },
+    ];
+    const options = {
+      config,
+      model,
+      requestedModel: "default",
+      userId: "alice",
+      userHash: "hash",
+      sessionStore: sessions,
+      handoffStore: handoffs,
+      agentIds: ["default"],
+      knownUsers: [],
+      mcpTools: [],
+      trace: "no" as const,
+      replay: true,
+    };
+
+    const first = await runResponse({
+      ...options,
+      body: chatRequestToResponses({ model: "default", messages: baseMessages }),
+    });
+    const firstRequest = captured.at(-1)!;
+    const sent = firstRequest.messages as Record<string, unknown>[];
+    expect(sent.map((message) => message.role)).toEqual(["system", "user", "user"]);
+    expect(String(sent[1]?.content)).toContain(COMPACTION_PREFIX);
+    expect(String(sent[1]?.content)).toContain("SUMMARY");
+    expect(String(sent[2]?.content)).toContain("u4");
+    expect(String(sent[2]?.content)).not.toContain("u3");
+
+    const conversationId = String(first.id);
+    const entry = sessions.latestCompaction(conversationId, "hash");
+    expect(entry).toMatchObject({ summary: "SUMMARY", coveredTurns: 3, keepTurns: 1, summarizedMessages: 6 });
+
+    const stored = sessions.get(conversationId, "hash")?.messages ?? [];
+    expect(stored.map((message) => message.role)).toEqual([
+      "user",
+      "assistant",
+      "user",
+      "assistant",
+      "user",
+      "assistant",
+      "user",
+      "assistant",
+    ]);
+    expect(JSON.stringify(stored)).not.toContain(COMPACTION_PREFIX);
+
+    // Next turn: below the threshold, so the stored summary is reused verbatim.
+    config.contextWindow = 1_000_000;
+    config.compactionThreshold = 1;
+    const replay = [
+      ...baseMessages,
+      { role: "assistant", content: "ok" },
+      { role: "user", content: longText("u5") },
+    ];
+    const second = await runResponse({
+      ...options,
+      body: chatRequestToResponses({ model: "default", messages: replay }),
+    });
+    const secondRequest = captured.at(-1)!;
+    const secondSent = secondRequest.messages as Record<string, unknown>[];
+    expect(secondSent.map((message) => message.role)).toEqual(["system", "user", "user", "assistant", "user"]);
+    expect(String(secondSent[1]?.content)).toContain("SUMMARY");
+    expect(String(secondSent[2]?.content)).toContain("u4");
+    expect(String(secondSent[4]?.content)).toContain("u5");
+
+    expect(sessions.latestCompaction(conversationId, "hash")?.id).toBe(entry?.id);
+    expect(sessions.get(String(second.id), "hash")?.conversationId).toBe(conversationId);
+  });
+});
+
+describe("request-level compaction", () => {
+  it("honors context_management.compact_threshold over the agent default", async () => {
+    const { config, sessions, handoffs } = await setup();
+    config.contextWindow = 1_000_000;
+    config.compactionThreshold = 0;
+    config.compactionKeepTurns = 1;
+    const longText = (text: string) => `${text} ${"x".repeat(2_000)}`;
+    const input = [
+      { role: "user", content: longText("u1") },
+      { role: "assistant", content: "a1" },
+      { role: "user", content: longText("u2") },
+      { role: "assistant", content: "a2" },
+      { role: "user", content: longText("u3") },
+    ];
+    const response = await runResponse({
+      config,
+      model,
+      requestedModel: "default",
+      userId: "alice",
+      userHash: "hash",
+      sessionStore: sessions,
+      handoffStore: handoffs,
+      agentIds: ["default"],
+      knownUsers: [],
+      mcpTools: [],
+      trace: "no",
+      replay: true,
+      body: {
+        input,
+        context_management: [{ type: "compaction", compact_threshold: 250 }],
+      },
+    });
+    expect(sessions.latestCompaction(String(response.id), "hash")).not.toBeNull();
+  });
+});
+
+describe("server-side compaction item", () => {
+  it("returns an encrypted compaction item that replays into the next request", async () => {
+    const { config, sessions, handoffs } = await setup();
+    config.contextWindow = 1_000_000;
+    config.compactionThreshold = 0;
+    config.compactionKeepTurns = 1;
+    const longText = (text: string) => `${text} ${"x".repeat(2_000)}`;
+    const input = [
+      { type: "message", role: "user", content: longText("u1") },
+      { type: "message", role: "assistant", content: [{ type: "output_text", text: "a1" }] },
+      { type: "message", role: "user", content: longText("u2") },
+      { type: "message", role: "assistant", content: [{ type: "output_text", text: "a2" }] },
+      { type: "message", role: "user", content: longText("u3") },
+    ];
+    const first = await runResponse({
+      config,
+      model,
+      requestedModel: "default",
+      userId: "alice",
+      userHash: "hash",
+      sessionStore: sessions,
+      handoffStore: handoffs,
+      agentIds: ["default"],
+      knownUsers: [],
+      mcpTools: [],
+      trace: "no",
+      replay: true,
+      body: { input, context_management: [{ type: "compaction", compact_threshold: 250 }] },
+    });
+    const output = first.output as Record<string, unknown>[];
+    const item = output.find((entry) => entry.type === "compaction");
+    expect(item).toBeDefined();
+    expect(typeof item?.encrypted_content).toBe("string");
+
+    const replay = await runResponse({
+      config,
+      model,
+      requestedModel: "default",
+      userId: "alice",
+      userHash: "hash",
+      sessionStore: sessions,
+      handoffStore: handoffs,
+      agentIds: ["default"],
+      knownUsers: [],
+      mcpTools: [],
+      trace: "no",
+      body: { input: [...output, { type: "message", role: "user", content: "and now?" }] },
+    });
+    const sent = captured.at(-1)?.messages as Record<string, unknown>[];
+    expect(String(sent[1]?.content)).toContain(COMPACTION_PREFIX);
+    expect(String(sent[1]?.content)).toContain("SUMMARY");
+    expect(replay.id).toBeTruthy();
+  });
+});
+
+describe("raw log retention", () => {
+  it("archives summarized turns and keeps the recent raw transcript", async () => {
+    const { config, sessions, handoffs } = await setup();
+    config.contextWindow = 500;
+    config.compactionThreshold = 0.5;
+    config.compactionKeepTurns = 1;
+    config.rawLogTurns = 1;
+    config.autoCompact = true;
+
+    const longText = (text: string) => `${text} ${"x".repeat(2_000)}`;
+    const messages = [
+      { role: "user", content: longText("u1") },
+      { role: "assistant", content: "a1" },
+      { role: "user", content: longText("u2") },
+      { role: "assistant", content: "a2" },
+      { role: "user", content: longText("u3") },
+      { role: "assistant", content: "a3" },
+      { role: "user", content: longText("u4") },
+    ];
+    const response = await runResponse({
+      config,
+      model,
+      requestedModel: "default",
+      userId: "alice",
+      userHash: "hash",
+      sessionStore: sessions,
+      handoffStore: handoffs,
+      agentIds: ["default"],
+      knownUsers: [],
+      mcpTools: [],
+      trace: "no",
+      replay: true,
+      body: chatRequestToResponses({ model: "default", messages }),
+    });
+
+    const conversationId = String(response.id);
+    expect(sessions.conversationMeta(conversationId, "hash")).toMatchObject({ archivedTurns: 3 });
+    expect(sessions.latestCompaction(conversationId, "hash")?.coveredTurns).toBe(0);
+    const stored = sessions.get(conversationId, "hash")?.messages ?? [];
+    expect(stored.map((message) => message.role)).toEqual(["user", "assistant"]);
+    expect(JSON.stringify(stored)).toContain("u4");
+    expect(JSON.stringify(stored)).not.toContain("u3");
+
+    const document = join(config.agentDir, "user-hash", "documents", `${conversationId}.md`);
+    expect(await Bun.file(document).exists()).toBe(true);
+    const text = await Bun.file(document).text();
+    expect(text).toContain("u1");
+    expect(text).toContain("u3");
+    expect(text).not.toContain("u4");
+
+    const replay = [
+      ...messages,
+      { role: "assistant", content: "ok" },
+      { role: "user", content: longText("u5") },
+    ];
+    const second = await runResponse({
+      config,
+      model,
+      requestedModel: "default",
+      userId: "alice",
+      userHash: "hash",
+      sessionStore: sessions,
+      handoffStore: handoffs,
+      agentIds: ["default"],
+      knownUsers: [],
+      mcpTools: [],
+      trace: "no",
+      replay: true,
+      body: chatRequestToResponses({ model: "default", messages: replay }),
+    });
+    expect(sessions.get(String(second.id), "hash")?.conversationId).toBe(conversationId);
   });
 });
 

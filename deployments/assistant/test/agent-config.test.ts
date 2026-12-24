@@ -26,7 +26,10 @@ const BASE: AssistantConfig = {
   vision: false,
   maxInputTokens: 0,
   compactionThreshold: 0.75,
+  autoCompact: true,
   compactionKeepTurns: 6,
+  compactionModel: "",
+  rawLogTurns: 250,
   memoryLimits: { memory: 2_200, user: 1_375 },
   basedir: "/tmp/assistant-data",
   agentsDir: "/tmp/assistant-agents",
@@ -65,7 +68,10 @@ apiKey: sk-other
 model: other:cloud
 maxInputTokens: 9000
 compactionThreshold: 0.5
+autoCompact: false
 compactionKeepTurns: 4
+compactionModel: small-model
+rawLogTurns: 100
 allowedUsers:
   - alice
   - bob
@@ -78,7 +84,10 @@ deniedUsers:
       model: "other:cloud",
       maxInputTokens: 9000,
       compactionThreshold: 0.5,
+      autoCompact: false,
       compactionKeepTurns: 4,
+      compactionModel: "small-model",
+      rawLogTurns: 100,
       allowedUsers: ["alice", "bob"],
       deniedUsers: ["mallory"],
     });
@@ -180,6 +189,12 @@ allowedReasoningEfforts:
     await expect(async () => loadAgentOverrides(await agentDir("compactionKeepTurns: 0\n"))).toThrow(
       "positive integer",
     );
+    await expect(async () => loadAgentOverrides(await agentDir('autoCompact: "true"\n'))).toThrow(
+      "must be true or false",
+    );
+    await expect(async () => loadAgentOverrides(await agentDir("rawLogTurns: -1\n"))).toThrow(
+      "non-negative integer",
+    );
     await expect(async () => loadAgentOverrides(await agentDir("compactionKeepTurns: 1.5\n"))).toThrow(
       "positive integer",
     );
@@ -227,11 +242,21 @@ describe("applyAgentOverrides", () => {
   });
 
   it("overrides compaction settings", () => {
-    const config = applyAgentOverrides(BASE, { compactionThreshold: 0.5, compactionKeepTurns: 4 });
+    const config = applyAgentOverrides(BASE, {
+      compactionThreshold: 0.5,
+      autoCompact: false,
+      compactionKeepTurns: 4,
+      compactionModel: "small-model",
+      rawLogTurns: 100,
+    });
     expect(config.compactionThreshold).toBe(0.5);
+    expect(config.autoCompact).toBe(false);
     expect(config.compactionKeepTurns).toBe(4);
     expect(BASE.compactionThreshold).toBe(0.75);
+    expect(BASE.autoCompact).toBe(true);
     expect(BASE.compactionKeepTurns).toBe(6);
+    expect(config.compactionModel).toBe("small-model");
+    expect(config.rawLogTurns).toBe(100);
   });
 
   it("overrides each memory markdown limit independently", () => {

@@ -25,6 +25,26 @@ export type TokenUsage = {
   cached_input_tokens: number | null;
 };
 
+export type CompactionTelemetry = {
+  agent: string;
+  created: boolean;
+  reused: boolean;
+  beforeTokens: number;
+  afterTokens: number;
+  coveredTurns: number;
+  keepTurns: number;
+  summarizedMessages: number;
+  durationMs: number;
+  model?: string;
+  archivedTurns?: number;
+};
+
+export type ArchiveTelemetry = {
+  agent: string;
+  archivedTurns: number;
+  documentPath: string;
+};
+
 export type RequestTelemetry = {
   span: Span;
   /** Ends the span and records the request metric exactly once. */
@@ -33,6 +53,10 @@ export type RequestTelemetry = {
   fail(error: unknown): void;
   /** Records token counters and usage attributes on the span. */
   recordUsage(usage: TokenUsage, attributes?: Attributes): void;
+  /** Records a compaction pass as a span event and metrics. */
+  recordCompaction(compaction: CompactionTelemetry): void;
+  /** Records raw-log archival as a span event and metrics. */
+  recordArchive(archive: ArchiveTelemetry): void;
   /** Wraps a response so the span ends when its body is consumed or cancelled. */
   wrap(response: Response): Response;
 };
@@ -91,6 +115,19 @@ export function createTelemetry(cfg: OtelConfig | null): Telemetry {
   const tokens: Counter = meter.createCounter("assistant.tokens", {
     description: "Tokens attributed to backend responses",
   });
+  const compactions: Counter = meter.createCounter("assistant.compactions", {
+    description: "Compaction passes that produced or reused a summary",
+  });
+  const compactionDuration: Histogram = meter.createHistogram("assistant.compaction.duration", {
+    description: "Time spent compacting a conversation",
+    unit: "ms",
+  });
+  const compactionTurns: Histogram = meter.createHistogram("assistant.compaction.turns", {
+    description: "Conversation turns replaced by a compaction summary",
+  });
+  const archives: Counter = meter.createCounter("assistant.archives", {
+    description: "Raw conversation turns archived to markdown documents",
+  });
 
   const addTokenCounts = (usage: TokenUsage, extra: Attributes) => {
     const base = { "gen_ai.request.model": usage.model, ...extra };
@@ -148,6 +185,39 @@ export function createTelemetry(cfg: OtelConfig | null): Telemetry {
         recordUsage(usage, extra = {}) {
           addTokenCounts(usage, extra);
           span.setAttributes({ ...usageAttributes(usage), ...extra });
+        },
+
+        recordCompaction(compaction) {
+          const attributes = {
+            "assistant.agent": compaction.agent,
+            "assistant.compaction.created": compaction.created,
+            "assistant.compaction.reused": compaction.reused,
+            "assistant.compaction.before_tokens": compaction.beforeTokens,
+            "assistant.compaction.after_tokens": compaction.afterTokens,
+            "assistant.compaction.covered_turns": compaction.coveredTurns,
+            "assistant.compaction.keep_turns": compaction.keepTurns,
+            "assistant.compaction.summarized_messages": compaction.summarizedMessages,
+            "assistant.compaction.duration_ms": compaction.durationMs,
+            ...(compaction.model ? { "assistant.compaction.model": compaction.model } : {}),
+            ...(compaction.archivedTurns ? { "assistant.compaction.archived_turns": compaction.archivedTurns } : {}),
+          };
+          span.addEvent("assistant.compaction", attributes);
+          const metricAttributes = {
+            "assistant.agent": compaction.agent,
+            "assistant.compaction.result": compaction.created ? "created" : "reused",
+          };
+          compactions.add(1, metricAttributes);
+          compactionDuration.record(compaction.durationMs, metricAttributes);
+          compactionTurns.record(compaction.coveredTurns, metricAttributes);
+        },
+
+        recordArchive(archive) {
+          span.addEvent("assistant.archive", {
+            "assistant.agent": archive.agent,
+            "assistant.archive.archived_turns": archive.archivedTurns,
+            "assistant.archive.document": archive.documentPath,
+          });
+          archives.add(1, { "assistant.agent": archive.agent, "assistant.archive.document": archive.documentPath });
         },
 
         wrap(response) {

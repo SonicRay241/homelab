@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type {
   AssistantMessage,
   ImageContent,
@@ -8,6 +9,7 @@ import type {
   Usage,
   UserMessage,
 } from "@mariozechner/pi-ai";
+import { compactionMessage, type CompactionPayload } from "./compaction.ts";
 import { isRecord } from "./guards.ts";
 
 export const EMPTY_USAGE: Usage = {
@@ -29,6 +31,8 @@ export interface ConvertedInput {
   messages: Message[];
   instructions: string[];
   callNames: Map<string, string>;
+  /** Latest compaction item replayed by a stateless client. */
+  compaction?: CompactionPayload;
 }
 
 const MAX_INPUT_ITEMS = 2_000;
@@ -137,12 +141,14 @@ export function collectToolNames(messages: Message[]): Map<string, string> {
 export function convertInput(
   input: unknown,
   knownToolNames: Map<string, string> = new Map(),
+  decodeCompaction?: (encryptedContent: string) => CompactionPayload | undefined,
 ): ConvertedInput {
   const messages: Message[] = [];
   const instructions: string[] = [];
   const callNames = new Map(knownToolNames);
   const items: unknown[] = typeof input === "string" ? [input] : Array.isArray(input) ? input : [];
   let pendingCalls: ToolCall[] = [];
+  let compaction: CompactionPayload | undefined;
 
   const flushCalls = () => {
     if (!pendingCalls.length) return;
@@ -159,6 +165,17 @@ export function convertInput(
     if (!isRecord(item)) continue;
 
     const type = stringField(item.type);
+    if (type === "compaction") {
+      const encrypted = stringField(item.encrypted_content);
+      const payload = encrypted ? decodeCompaction?.(encrypted) : undefined;
+      if (!payload) continue;
+      // Items before the latest compaction item are already represented by the summary.
+      messages.length = 0;
+      pendingCalls = [];
+      messages.push(compactionMessage(payload.summary));
+      compaction = payload;
+      continue;
+    }
     if (type === "function_call") {
       const callId = stringField(item.call_id) ?? stringField(item.id) ?? "";
       const name = stringField(item.name) ?? "";
@@ -227,7 +244,7 @@ export function convertInput(
   }
   flushCalls();
 
-  return { messages: mergeAssistantMessages(messages), instructions, callNames };
+  return { messages: mergeAssistantMessages(messages), instructions, callNames, ...(compaction ? { compaction } : {}) };
 }
 
 /** OpenAI providers dislike consecutive assistant messages; merge replayed items. */
@@ -264,6 +281,82 @@ export function extractClientTools(raw: unknown): ClientTool[] {
   return tools;
 }
 
+function responseItemId(prefix: string): string {
+  return `${prefix}_${randomUUID().replaceAll("-", "")}`;
+}
+
+/** Projects pi messages back into Responses input items for the compact endpoint. */
+export function messagesToResponseItems(messages: Message[]): Record<string, unknown>[] {
+  const items: Record<string, unknown>[] = [];
+  for (const message of messages) {
+    if (message.role === "user") {
+      const content =
+        typeof message.content === "string"
+          ? [{ type: "input_text", text: message.content }]
+          : message.content.map((part) =>
+              part.type === "text"
+                ? { type: "input_text", text: part.text }
+                : { type: "input_image", image_url: `data:${part.mimeType};base64,${part.data}` },
+            );
+      items.push({ id: responseItemId("msg"), type: "message", status: "completed", role: "user", content });
+      continue;
+    }
+    if (message.role === "toolResult") {
+      items.push({
+        type: "function_call_output",
+        call_id: message.toolCallId,
+        output: message.content.map((part) => (part.type === "text" ? part.text : "[image]")).join("\n"),
+      });
+      continue;
+    }
+    const text = message.content.filter((part) => part.type === "text");
+    if (text.length) {
+      items.push({
+        id: responseItemId("msg"),
+        type: "message",
+        status: "completed",
+        role: "assistant",
+        content: text.map((part) => ({ type: "output_text", text: part.text, annotations: [] })),
+      });
+    }
+    for (const part of message.content) {
+      if (part.type !== "toolCall") continue;
+      items.push({
+        id: responseItemId("fc"),
+        type: "function_call",
+        status: "completed",
+        call_id: part.id,
+        name: part.name,
+        arguments: JSON.stringify(part.arguments),
+      });
+    }
+  }
+  return items;
+}
+
+export function compactionItem(id: string, encryptedContent: string): Record<string, unknown> {
+  return { id, type: "compaction", encrypted_content: encryptedContent };
+}
+
+export function outputCompactionItem(id: string, encryptedContent: string): OutputItem {
+  return { id, type: "compaction", encrypted_content: encryptedContent };
+}
+
+export function compactedResponseShape(options: {
+  id: string;
+  createdAt: number;
+  output: unknown[];
+  usage: Record<string, unknown>;
+}): Record<string, unknown> {
+  return {
+    id: options.id,
+    object: "response.compaction",
+    created_at: options.createdAt,
+    output: options.output,
+    usage: options.usage,
+  };
+}
+
 export interface RunUsage {
   inputTokens: number;
   cachedTokens: number;
@@ -274,14 +367,15 @@ export interface RunUsage {
 
 export interface OutputItem {
   id: string;
-  type: "message" | "function_call" | "reasoning";
-  status: "completed";
+  type: "message" | "function_call" | "reasoning" | "compaction";
+  status?: "completed";
   role?: "assistant";
   content?: { type: "output_text"; text: string; annotations: unknown[] }[];
   summary?: { type: "summary_text"; text: string }[];
   call_id?: string;
   name?: string;
   arguments?: string;
+  encrypted_content?: string;
 }
 
 export function outputReasoningItem(id: string, text: string): OutputItem {

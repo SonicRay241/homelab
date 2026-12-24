@@ -18,7 +18,10 @@ const ALLOWED_KEYS = new Set([
   "maxTokens",
   "maxInputTokens",
   "compactionThreshold",
+  "autoCompact",
   "compactionKeepTurns",
+  "compactionModel",
+  "rawLogTurns",
   "memoryLimit",
   "userLimit",
   "allowedUsers",
@@ -36,7 +39,10 @@ export interface AgentOverrides {
   maxTokens?: number;
   maxInputTokens?: number;
   compactionThreshold?: number;
+  autoCompact?: boolean;
   compactionKeepTurns?: number;
+  compactionModel?: string;
+  rawLogTurns?: number;
   /** Character budget for MEMORY.md. */
   memoryLimit?: number;
   /** Character budget for USER.md. */
@@ -138,12 +144,21 @@ export function loadAgentOverrides(agentDir: string): AgentOverrides {
     }
     overrides.compactionThreshold = value;
   }
+  if ("autoCompact" in parsed) overrides.autoCompact = booleanValue(parsed.autoCompact, "autoCompact", file);
   if ("compactionKeepTurns" in parsed) {
     const value = parsed.compactionKeepTurns;
     if (typeof value !== "number" || !Number.isInteger(value) || value < 1) {
       throw new Error(`${file}: compactionKeepTurns must be a positive integer`);
     }
     overrides.compactionKeepTurns = value;
+  }
+  if ("compactionModel" in parsed) overrides.compactionModel = stringValue(parsed.compactionModel, "compactionModel", file);
+  if ("rawLogTurns" in parsed) {
+    const value = parsed.rawLogTurns;
+    if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+      throw new Error(`${file}: rawLogTurns must be a non-negative integer`);
+    }
+    overrides.rawLogTurns = value;
   }
   if ("memoryLimit" in parsed) overrides.memoryLimit = positiveInteger(parsed.memoryLimit, "memoryLimit", file);
   if ("userLimit" in parsed) overrides.userLimit = positiveInteger(parsed.userLimit, "userLimit", file);
@@ -174,7 +189,10 @@ export function applyAgentOverrides(config: AssistantConfig, overrides: AgentOve
     maxTokens: overrides.maxTokens ?? config.maxTokens,
     maxInputTokens: overrides.maxInputTokens ?? config.maxInputTokens,
     compactionThreshold: overrides.compactionThreshold ?? config.compactionThreshold,
+    autoCompact: overrides.autoCompact ?? config.autoCompact,
     compactionKeepTurns: overrides.compactionKeepTurns ?? config.compactionKeepTurns,
+    compactionModel: overrides.compactionModel ?? config.compactionModel,
+    rawLogTurns: overrides.rawLogTurns ?? config.rawLogTurns,
     memoryLimits: {
       memory: overrides.memoryLimit ?? config.memoryLimits.memory,
       user: overrides.userLimit ?? config.memoryLimits.user,

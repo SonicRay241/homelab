@@ -1,4 +1,12 @@
+import { randomUUID } from "node:crypto";
 import { discoverAgents, resolveAgent, type AgentDefinition } from "./src/agents.ts";
+import {
+  compactMessages,
+  createLlmSummarizer,
+  decodeCompactionItem,
+  encodeCompactionItem,
+  summarizerModel,
+} from "./src/compaction.ts";
 import { modelMetadata } from "./src/model.ts";
 import { createInfisicalClient } from "./src/auth/infisical.ts";
 import { keyHash, requestToken, UserRegistry } from "./src/auth/users.ts";
@@ -9,6 +17,10 @@ import {
   ChatCompletionStream,
   chatCompletionShape,
   chatRequestToResponses,
+  compactedResponseShape,
+  compactionItem,
+  convertInput,
+  messagesToResponseItems,
   SseWriter,
   type SseSink,
 } from "./src/openai.ts";
@@ -87,6 +99,7 @@ function routeFor(path: string): string {
   if (path === "/health" || path === "/") return path;
   if (path === "/models" || path === "/v1/models") return "/v1/models";
   if (path === "/responses" || path === "/v1/responses") return "/v1/responses";
+  if (path === "/responses/compact" || path === "/v1/responses/compact") return "/v1/responses/compact";
   if (path === "/chat/completions" || path === "/v1/chat/completions") return "/v1/chat/completions";
   if (path === "/handoffs" || path === "/v1/handoffs") return "/v1/handoffs";
   if (path.startsWith("/models/") || path.startsWith("/v1/models/")) return "/v1/models/:id";
@@ -239,7 +252,12 @@ async function handleRequest(request: Request, url: URL, requestTelemetry: Reque
   if (path === "/health") {
     return json({ ok: true, authReady: registry.ready, users: registry.size, agents: agents.map((agent) => agent.id) });
   }
-  if (path === "/") return json({ name: "pi-assistant", endpoints: ["/v1/responses", "/v1/chat/completions", "/v1/models", "/v1/handoffs"] });
+  if (path === "/") {
+    return json({
+      name: "pi-assistant",
+      endpoints: ["/v1/responses", "/v1/responses/compact", "/v1/chat/completions", "/v1/models", "/v1/handoffs"],
+    });
+  }
 
   if (!registry.ready) return apiError("Service Unavailable: authentication backend not ready", 503, "service_unavailable");
   const token = requestToken(request);
@@ -310,6 +328,121 @@ async function handleRequest(request: Request, url: URL, requestTelemetry: Reque
       if (record) return json(record.response);
     }
     return apiError("Response not found", 404, "not_found");
+  }
+
+  if (request.method === "POST" && (path === "/v1/responses/compact" || path === "/responses/compact")) {
+    let parsed: unknown;
+    try {
+      parsed = await request.json();
+    } catch {
+      return apiError("Request body must be valid JSON", 400, "invalid_json");
+    }
+    if (!isRecord(parsed)) return apiError("Request body must be a JSON object", 400, "invalid_request");
+
+    const agent = resolveAgent(agents, baseConfig.agentId, parsed.model);
+    if (!agent) {
+      return apiError(
+        `Unknown model ${JSON.stringify(parsed.model)}. Available agents: ${allowedAgentIds.join(", ")}`,
+        404,
+        "model_not_found",
+      );
+    }
+    if (!isUserAllowed(agent.config, userId)) {
+      return apiError(`User ${userId} is not allowed to use agent ${agent.id}`, 403, "user_not_allowed");
+    }
+    const sessionStore = sessionStores.get(agent.id);
+    if (!sessionStore) return apiError(`No session store for agent ${agent.id}`, 500, "server_error");
+
+    let previous: ReturnType<SessionStore["get"]> = null;
+    if (typeof parsed.previous_response_id === "string") {
+      previous = sessionStore.get(parsed.previous_response_id, userHash);
+      if (!previous) return apiError("Unknown previous_response_id", 404, "not_found");
+    }
+
+    const decoded = convertInput(parsed.input, new Map(), (encrypted) =>
+      decodeCompactionItem(encrypted, agent.config.apiKey),
+    );
+    const messages =
+      previous && !decoded.compaction ? [...previous.messages, ...decoded.messages] : decoded.messages;
+    if (!messages.length) return apiError("input is required", 400, "invalid_request");
+    const stored =
+      previous && !decoded.compaction ? sessionStore.latestCompaction(previous.conversationId, userHash) : null;
+
+    const summaryModel = summarizerModel(agent.model, agent.config.compactionModel);
+    const started = performance.now();
+    try {
+      const result = await compactMessages({
+        systemPrompt:
+          typeof parsed.instructions === "string" ? parsed.instructions : (previous?.systemPrompt ?? ""),
+        messages,
+        tools: [],
+        keepTurns: agent.config.compactionKeepTurns,
+        thresholdTokens: 1,
+        autoCompact: true,
+        force: true,
+        previous: stored ? { summary: stored.summary, coveredTurns: stored.coveredTurns } : null,
+        summarizer: createLlmSummarizer(summaryModel, agent.config.apiKey),
+      });
+      if (!result.entry) return apiError("input is too short to compact", 400, "invalid_request");
+      requestTelemetry.recordCompaction({
+        agent: agent.id,
+        created: true,
+        reused: false,
+        beforeTokens: result.beforeTokens,
+        afterTokens: result.afterTokens,
+        coveredTurns: result.coveredTurns,
+        keepTurns: result.entry.keepTurns,
+        summarizedMessages: result.entry.summarizedMessages,
+        durationMs: performance.now() - started,
+        model: summaryModel.id,
+      });
+
+      const createdAt = Date.now();
+      const saved = previous
+        ? sessionStore.saveCompaction({
+            conversationId: previous.conversationId,
+            userHash,
+            agentId: agent.id,
+            createdAt,
+            ...result.entry,
+          })
+        : undefined;
+      const itemId = saved?.id ?? `cmp_${randomUUID().replaceAll("-", "")}`;
+      const created_at = Math.floor(createdAt / 1_000);
+      const encrypted = encodeCompactionItem(
+        {
+          summary: result.entry.summary,
+          coveredTurns: result.entry.coveredTurns,
+          keepTurns: result.entry.keepTurns,
+          createdAt,
+          beforeTokens: result.entry.beforeTokens,
+          afterTokens: result.entry.afterTokens,
+          ...(saved ? { id: saved.id } : {}),
+          ...(previous ? { conversationId: previous.conversationId } : {}),
+        },
+        agent.config.apiKey,
+      );
+      const tail = messagesToResponseItems(result.messages.slice(1));
+      const outputTokens = Math.ceil(result.entry.summary.length / 4);
+      return json(
+        compactedResponseShape({
+          id: `resp_${randomUUID().replaceAll("-", "")}`,
+          createdAt: created_at,
+          output: [compactionItem(itemId, encrypted), ...tail],
+          usage: {
+            input_tokens: result.beforeTokens,
+            input_tokens_details: { cached_tokens: 0, cache_write_tokens: 0 },
+            output_tokens: outputTokens,
+            output_tokens_details: { reasoning_tokens: 0 },
+            total_tokens: result.beforeTokens + outputTokens,
+          },
+        }),
+      );
+    } catch (error) {
+      requestTelemetry.fail(error);
+      console.error("compact failed", error);
+      return apiError(error instanceof Error ? error.message : String(error), 500, "server_error");
+    }
   }
 
   const chat = path === "/v1/chat/completions" || path === "/chat/completions";

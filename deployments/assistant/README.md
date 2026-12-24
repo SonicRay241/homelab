@@ -101,7 +101,10 @@ vision: true
 maxTokens: 16384
 maxInputTokens: 100000
 compactionThreshold: 0.75
-compactionKeepTurns: 6
+autoCompact: true
+compactionKeepTurns: 5
+compactionModel: ""
+rawLogTurns: 250
 memoryLimit: 2200
 userLimit: 1375
 allowedUsers:
@@ -125,8 +128,12 @@ allowedReasoningEfforts:
 - `maxInputTokens` is a non-negative integer; `0` disables the input check for that agent.
 - `vision` declares that the agent's model accepts image input (default `false`; no env switch).
   When `false`, images from clients or tools are dropped instead of being sent to the backend.
-- `compactionThreshold` is in `[0,1]` (`0` disables compaction); `compactionKeepTurns` is a
-  positive integer.
+- `compactionThreshold` is in `[0,1]` (`0` disables compaction); `autoCompact` turns automatic
+  compaction on or off for the agent; `compactionKeepTurns` is the number of recent user turns kept
+  verbatim after a compaction (default `5`).
+- `compactionModel` overrides the summarizer model for this agent (empty uses the chat model).
+  `rawLogTurns` caps raw turns per conversation before already-summarized turns are archived to a
+  markdown document (default `250`; `0` disables archival).
 - `memoryLimit` / `userLimit` set the character budgets for this agent's `MEMORY.md` / `USER.md`
   (defaults `2200` / `1375`, positive integers). They apply to the store's enforcement, the usage
   counters, and the limit text in the system prompt and `server_memory` tool description.
@@ -236,9 +243,10 @@ BASEDIR/agent/
   working. Agent ids win if an id collides with an alias.
 - Agent directories are discovered at startup; restart after adding, removing, or renaming one.
 - Each agent applies its own `config.yaml` overrides (backend URL/key/model, `vision`,
-  `maxTokens`, `maxInputTokens`, `compactionThreshold`, `compactionKeepTurns`, `memoryLimit`, `userLimit`,
-  `allowedUsers`, `deniedUsers`), SOUL prompt, sessions, workspace, memory namespace, skill
-  namespace, and `mcp.json` servers. Infisical, port, `BASEDIR`, and
+  `maxTokens`, `maxInputTokens`, `compactionThreshold`, `autoCompact`, `compactionKeepTurns`,
+  `compactionModel`, `rawLogTurns`, `memoryLimit`, `userLimit`, `allowedUsers`, `deniedUsers`),
+  SOUL prompt, sessions, workspace, memory namespace, skill namespace, and `mcp.json` servers.
+  Infisical, port, `BASEDIR`, and
   refresh settings remain process-wide.
 
 ## Environment
@@ -266,7 +274,10 @@ BASEDIR/agent/
 | `CONTEXT_WINDOW` / `MAX_TOKENS` | no | `128000` / `8192` | Model metadata |
 | `MAX_INPUT_TOKENS` | no | `0` | Estimated input-token cap per request; `0` disables it |
 | `COMPACTION_THRESHOLD` | no | `0.75` | Fraction of `CONTEXT_WINDOW` that triggers compaction; `0` disables |
-| `COMPACTION_KEEP_TURNS` | no | `6` | Recent conversation turns kept verbatim |
+| `AUTO_COMPACT` | no | `true` | Set to `false` to disable automatic compaction |
+| `COMPACTION_KEEP_TURNS` | no | `5` | Recent conversation turns kept verbatim |
+| `COMPACTION_MODEL` | no | – | Summarizer model; unset uses `MODEL` |
+| `RAW_LOG_TURNS` | no | `250` | Raw turns per conversation before summarized turns are archived; `0` disables |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | no | – | OTLP/HTTP collector base URL; telemetry is off when unset |
 | `OTEL_SERVICE_NAME` | no | `pi-assistant` | `service.name` resource attribute |
 | `OTEL_SDK_DISABLED` | no | – | `1`/`true` turns telemetry off explicitly |
@@ -302,6 +313,27 @@ curl http://localhost:8787/v1/responses \
   -d '{"model":"default","previous_response_id":"resp_...","input":[{"type":"function_call_output","call_id":"call_...","output":"Sunny, 22C"}]}'
 ```
 
+### Compaction
+
+`POST /v1/responses/compact` (and `/responses/compact`) follows the OpenAI compact API: it returns
+`object: "response.compaction"` with `output` and `usage`, and an opaque `compaction` item carrying
+the summary plus the retained tail. The tail is **not** stored as a snapshot; the item references
+the conversation/entry and the endpoint returns the tail items to the upstream proxy for replay.
+
+```bash
+curl http://localhost:8787/v1/responses/compact \
+  -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"model":"default","input":[{"role":"user","content":"..."}]}'
+```
+
+- Replay the compacted `output` (compaction item first, then tail items) as the next request's
+  `input`; this server verifies the item's HMAC and drops items before it.
+- `POST /v1/responses` also accepts the OpenAI server-side form
+  `context_management: [{"type":"compaction","compact_threshold": N}]`, which overrides the
+  `compactionThreshold` for that request.
+- With `previous_response_id`, a compact call persists its entry on that conversation; without it the
+  call is stateless and only returns the item.
+
 ### Chat Completions
 
 `POST /v1/chat/completions` (and `/chat/completions`) accepts the standard chat shape and returns
@@ -328,7 +360,8 @@ curl http://localhost:8787/v1/chat/completions \
   Server tool calls never appear as `tool_calls`; with `x-pi-trace` they are appended to
   `delta.content` as trace text.
 
-Also implemented: `GET /v1/responses/:id` (if `store` was not `false`), `GET /v1/models/:id`,
+Also implemented: `POST /v1/responses/compact`, `GET /v1/responses/:id` (if `store` was not
+`false`), `GET /v1/models/:id`,
 `GET /v1/handoffs`, `GET /v1/handoffs/:id`, `POST /v1/handoffs/:id/consume`,
 `GET /health` (`{ok,authReady,users,agents}`), CORS preflight. Errors use the OpenAI
 `{error:{message,type,param,code}}` shape.
@@ -422,17 +455,21 @@ another agent or user, send a handoff with `skill: <name>`; the handoff stores t
 
 ## Sessions
 
-One SQLite database per agent: `BASEDIR/agent/<agent>/sessions.db` (WAL mode), tables `session` and
-`chat_log`.
+One SQLite database per agent: `BASEDIR/agent/<agent>/sessions.db` (WAL mode), tables `session`,
+`chat_log`, `compaction`, and `conversation` (archival offsets and document path).
 
 - `session` has one row per API turn: `response_id`, `conversation_id`, `previous_response_id`,
   `user_hash`, `agent_id`, timestamp, the frozen base system prompt, the Responses payload, and a
   `checkpoint` flag. `chat_log` stores the messages that turn added, keyed by the `session_id`
   foreign key, with the turn timestamp, a per-turn sequence, and per-message search text.
 - Turns store only their delta. Responses requests append the new messages after their
-  `previous_response_id`; compaction writes a checkpoint. Chat Completions clients replay the whole
-  transcript, so the store matches the longest stored prefix and writes only the new suffix into
-  the same conversation instead of copying the conversation again.
+  `previous_response_id`; Chat Completions clients replay the whole transcript, so the store matches
+  the longest stored prefix and writes only the new suffix into the same conversation instead of
+  copying the conversation again. Compaction itself does not rewrite raw rows; archival prunes only
+  turns already covered by a summary.
+- `compaction` holds one row per applied summary: `conversation_id`, `covered_turns`, `keep_turns`,
+  the summary text, summarized message count, and token estimates. The newest row for a conversation
+  is applied between the system prompt and the verbatim tail.
 - Queries are filtered by the short API-key hash (`user_hash`) and response id. The agent is
   implicit in the database file.
 - `previous_response_id` works after a restart and is rejected if the id belongs to another user
@@ -444,6 +481,10 @@ One SQLite database per agent: `BASEDIR/agent/<agent>/sessions.db` (WAL mode), t
   and insertion order), plus `response_id`, conversation id, timestamp, and a snippet for other
   matches. Pass `response_id` to restrict the search to one stored response.
 - The old full-snapshot schema (`messages` JSON per row) is migrated automatically on startup.
+- Upgrading from the pre-compaction schema (master) is in place: missing `compaction`/`conversation`
+  tables are created, conversation rows are backfilled, and `PRAGMA user_version` is set to `2`.
+  Existing transcripts are left untouched until a new compaction/archival runs. Rolling back is
+  schema-safe, but archived turns are removed from `chat_log` (their markdown documents remain).
 
 ## Handoffs
 
@@ -497,17 +538,41 @@ curl -X POST "http://localhost:8787/v1/handoffs/$ID/consume?target=coding" \
 
 ## Compaction
 
-When the estimated prompt exceeds `COMPACTION_THRESHOLD × CONTEXT_WINDOW` (capped by
-`MAX_INPUT_TOKENS` when set), older conversation units are summarized before the model call:
+Auto-compaction runs before the model call when `autoCompact` is on and the estimated prompt
+exceeds `COMPACTION_THRESHOLD × CONTEXT_WINDOW` (capped by `MAX_INPUT_TOKENS` when set). The context
+for the model is ordered as:
 
-- The last `COMPACTION_KEEP_TURNS` user turns (including their assistant and tool messages) are kept
-  verbatim.
-- Older turns are summarized by the same backend model; if that call fails, a deterministic digest
-  is used so a chat never wedges.
-- The summary is inserted as a reference-only user message and the compacted transcript replaces
-  the stored session state, giving long conversations a bounded context.
-- Set `compactionThreshold` in `config.yaml` or `COMPACTION_THRESHOLD=0` to disable compaction for an
-  agent.
+1. The base system prompt (SOUL, tool instructions, memory/user markdown, skills, handoffs).
+2. One reference-only compaction message with the handoff summary and pointers to
+   `server_session_search`, handoff inbox/read, and skill search for recovering details.
+3. The last `COMPACTION_KEEP_TURNS` user turns verbatim (assistant and tool messages included).
+
+Each applied compaction is persisted in the `compaction` table as a new entry for the conversation:
+the summary, `covered_turns`, `keep_turns`, summarized message count, and token estimates. Later
+requests reuse the newest entry instead of re-summarizing; when the tail grows past the threshold
+again, the previous summary and the newly covered turns are folded into one cumulative entry. The
+raw transcript stays in `chat_log` until archival prunes it, so compaction alone leaves search and
+replay unaffected. Branching from a turn that already has a child starts a new conversation seeded
+from the fork point and carries the latest summary forward.
+
+Raw logs are bounded per conversation: once a conversation exceeds `rawLogTurns`, turns already
+covered by the latest compaction are rewritten into
+`<workspace>/documents/<conversation-id>.md` and removed from `chat_log`. `server_session_search`
+then no longer surfaces those turns; they survive only in the markdown document. The summary still
+covers them, the raw tail stays verbatim, and replay offsets account for the archived prefix. The
+archive path is recorded on the `conversation` row; `server_read` can load it from the workspace.
+
+Compaction emits an `assistant.compaction` span event plus `assistant.compactions`,
+`assistant.compaction.duration`, and `assistant.compaction.turns` metrics; archival emits
+`assistant.archive`.
+
+- The summarizer uses the same backend model and is asked to preserve decisions, constraints,
+  file paths, open tasks, and references to handoffs/skills; a deterministic digest is used if the
+  call fails.
+- Set `autoCompact: false` in `config.yaml` to disable compaction for one agent, or
+  `COMPACTION_THRESHOLD=0` / `AUTO_COMPACT=false` for the default.
+- `compactionModel` defaults to the chat model; point it at a cheaper/smaller model only when its
+  context window can hold the summarized turns.
 
 ## Workspace tools
 
@@ -530,8 +595,9 @@ not passed in its environment.
   skills, workspaces, and handoffs also survive restarts. Sessions are filtered by the short API-key hash,
   so rotating a user's key starts a fresh session namespace (handoffs are addressed to the user id,
   so a new key still reaches the same inbox). `store: false` skips persistence for that response.
-- Auto-compaction runs before the model call and after the input-limit estimate; the summary call
-  uses the same backend model and is not counted as user-visible output tokens.
+- Auto-compaction runs before the model call and after the input-limit estimate; each applied
+  compaction is persisted in `sessions.db` and reused until the context crosses the threshold again.
+  The summary call uses the same backend model and is not counted as user-visible output tokens.
 - `MAX_INPUT_TOKENS` / `maxInputTokens` rejects oversized requests with `400
   context_length_exceeded` before the model call. The estimate is approximate (4 chars/token,
   fixed 1000 tokens per image, tool schemas included), not a model tokenizer. The limit is checked

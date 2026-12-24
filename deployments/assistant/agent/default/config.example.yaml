@@ -13,7 +13,14 @@
 # maxTokens: 8192
 # maxInputTokens: 100000
 # compactionThreshold: 0.75
-# compactionKeepTurns: 6
+# Compact automatically when the estimated context crosses the threshold.
+# autoCompact: true
+# Recent turns kept verbatim after compaction (default 5).
+# compactionKeepTurns: 5
+# Summarizer model; empty uses the chat model.
+# compactionModel: ""
+# Raw turns kept for lookups before archiving to a document; 0 disables.
+# rawLogTurns: 250
 # Character budgets for MEMORY.md and USER.md.
 # memoryLimit: 2200
 # userLimit: 1375

@@ -1,7 +1,9 @@
 import { Database } from "bun:sqlite";
-import { mkdirSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { appendFileSync, existsSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { ImageContent, Message, TextContent } from "@mariozechner/pi-ai";
+import { messageToText, splitUnits } from "./compaction.ts";
 import type { AssistantConfig } from "./config.ts";
 
 const MAX_SEARCH_TEXT = 500_000;
@@ -23,12 +25,44 @@ export interface SessionRecord {
 }
 
 export interface SessionSave extends Omit<SessionRecord, "conversationId"> {
+  /** Conversation resolved before the run; omitted for a new conversation. */
+  conversationId?: string;
+  /** Delta start already computed by the caller (avoids replay scans after archival). */
+  start?: number;
   /**
    * Chat clients replay the whole transcript on every request. When true, an existing
    * stored transcript that is a prefix of this one is reused and only the new suffix is
    * written, instead of copying the conversation again.
    */
   replay?: boolean;
+}
+
+export interface CompactionRecord {
+  id: string;
+  conversationId: string;
+  userHash: string;
+  agentId: string;
+  createdAt: number;
+  /** Conversation units replaced by `summary`; the tail after this stays verbatim. */
+  coveredTurns: number;
+  keepTurns: number;
+  summarizedMessages: number;
+  summary: string;
+  beforeTokens: number;
+  afterTokens: number;
+}
+
+export interface CompactionSave extends Omit<CompactionRecord, "id"> {}
+
+export interface ConversationMeta {
+  conversationId: string;
+  archivedTurns: number;
+  documentPath?: string;
+}
+
+export interface ArchiveResult {
+  archivedTurns: number;
+  documentPath: string;
 }
 
 export interface SessionSearchResult {
@@ -163,11 +197,25 @@ export class SessionStore {
   }
 
   private migrate(): void {
+    const versionRow = this.db.query("PRAGMA user_version").get() as { user_version?: number } | null;
+    const version = Number(versionRow?.user_version ?? 0);
     const columns = this.db.query("PRAGMA table_info(session)").all() as { name: string }[];
     const legacy = columns.length > 0 && !columns.some((column) => column.name === "conversation_id");
     if (legacy) this.db.run("ALTER TABLE session RENAME TO session_legacy");
     this.createTables();
     if (legacy) this.migrateLegacy();
+    if (version < 2) {
+      // Production databases from before per-conversation metadata still have session rows.
+      const backfill = this.db.run(`
+        INSERT OR IGNORE INTO conversation (id, user_hash, agent_id, created_at, updated_at)
+        SELECT conversation_id, user_hash, agent_id, MIN(created_at), MAX(created_at)
+        FROM session GROUP BY conversation_id, user_hash, agent_id
+      `);
+      this.db.run("PRAGMA user_version = 2");
+      if (backfill.changes > 0) {
+        console.log(`[sessions] backfilled ${backfill.changes} conversation rows`);
+      }
+    }
   }
 
   private createTables(): void {
@@ -200,6 +248,35 @@ export class SessionStore {
     this.db.run("CREATE INDEX IF NOT EXISTS idx_session_conversation ON session(conversation_id, created_at)");
     this.db.run("CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_log_session_seq ON chat_log(session_id, seq)");
     this.db.run("CREATE INDEX IF NOT EXISTS idx_chat_log_conversation ON chat_log(conversation_id, created_at, id)");
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS compaction (
+        id TEXT PRIMARY KEY,
+        conversation_id TEXT NOT NULL,
+        user_hash TEXT NOT NULL,
+        agent_id TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        covered_turns INTEGER NOT NULL,
+        keep_turns INTEGER NOT NULL,
+        summarized_messages INTEGER NOT NULL,
+        summary TEXT NOT NULL,
+        before_tokens INTEGER NOT NULL,
+        after_tokens INTEGER NOT NULL
+      )
+    `);
+    this.db.run(
+      "CREATE INDEX IF NOT EXISTS idx_compaction_conversation ON compaction(conversation_id, user_hash, created_at DESC)",
+    );
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS conversation (
+        id TEXT PRIMARY KEY,
+        user_hash TEXT NOT NULL,
+        agent_id TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        archived_turns INTEGER NOT NULL DEFAULT 0,
+        document_path TEXT
+      )
+    `);
   }
 
   /** One-time import of the old full-snapshot schema (`messages`/`search_text` blobs). */
@@ -275,6 +352,13 @@ export class SessionStore {
         JSON.stringify(record.response),
         record.checkpoint ?? 0,
       );
+    this.db
+      .prepare(
+        `INSERT INTO conversation (id, user_hash, agent_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET updated_at = excluded.updated_at`,
+      )
+      .run(record.conversationId, record.userHash, record.agentId, record.createdAt, record.createdAt);
     this.db.run("DELETE FROM chat_log WHERE session_id = ?", [record.responseId]);
     const insert = this.db.prepare(
       `INSERT INTO chat_log (session_id, conversation_id, seq, created_at, role, message, search_text)
@@ -293,20 +377,38 @@ export class SessionStore {
     });
   }
 
-  private candidates(
-    record: SessionSave,
-  ): { conversationId: string; start: number; checkpoint?: number } | undefined {
-    if (record.previousResponseId) {
-      const parent = this.get(record.previousResponseId, record.userHash);
+  private resolve(options: {
+    userHash: string;
+    agentId: string;
+    responseId: string;
+    messages: Message[];
+    previousResponseId?: string | null;
+    replay?: boolean;
+  }): {
+    conversationId: string;
+    start: number;
+    checkpoint?: number;
+    forkFrom?: string;
+    archivedTurns?: number;
+  } | undefined {
+    if (options.previousResponseId) {
+      const parent = this.get(options.previousResponseId, options.userHash);
       if (parent) {
-        const start = isPrefix(projections(parent.messages, false), projections(record.messages, false))
+        const sibling = this.db
+          .query("SELECT 1 AS n FROM session WHERE previous_response_id = ? AND user_hash = ? LIMIT 1")
+          .get(options.previousResponseId, options.userHash);
+        if (sibling) {
+          // Branching from an already-extended turn starts a fresh conversation seeded below.
+          return { conversationId: options.responseId || parent.conversationId, start: 0, forkFrom: parent.conversationId };
+        }
+        const start = isPrefix(projections(parent.messages, false), projections(options.messages, false))
           ? parent.messages.length
           : 0;
-        // Compaction rewrites the transcript; the full copy becomes a new checkpoint.
+        // A rewritten transcript (legacy snapshot, branch) becomes a checkpoint.
         return { conversationId: parent.conversationId, start, checkpoint: start === 0 ? 1 : 0 };
       }
     }
-    if (!record.replay) return undefined;
+    if (!options.replay) return undefined;
 
     const rows = this.db
       .query(
@@ -314,32 +416,125 @@ export class SessionStore {
          WHERE user_hash = ? AND agent_id = ? AND response_id <> ?
          ORDER BY created_at DESC LIMIT ?`,
       )
-      .all(record.userHash, record.agentId, record.responseId, REPLAY_CANDIDATES) as {
+      .all(options.userHash, options.agentId, options.responseId, REPLAY_CANDIDATES) as {
       response_id: string;
     }[];
-    const incoming = projections(record.messages, true);
-    let best: { conversationId: string; start: number; length: number } | undefined;
+    const incomingUnits = splitUnits(options.messages);
+    let best:
+      | { conversationId: string; start: number; length: number; archivedTurns: number }
+      | undefined;
     for (const row of rows) {
-      const prior = this.get(row.response_id, record.userHash);
+      const prior = this.get(row.response_id, options.userHash);
       if (!prior) continue;
+      const archived = this.conversationMeta(prior.conversationId, options.userHash)?.archivedTurns ?? 0;
+      const sliced = archived > 0 ? incomingUnits.slice(archived).flat() : options.messages;
+      const incoming = projections(sliced, true);
       const prefix = projections(prior.messages, true);
       if (!isPrefix(prefix, incoming)) continue;
       if (best && prefix.length <= best.length) continue;
       best = {
         conversationId: prior.conversationId,
-        start: indexAfterVisible(record.messages, prefix.length),
+        start: options.messages.length - sliced.length + indexAfterVisible(sliced, prefix.length),
         length: prefix.length,
+        archivedTurns: archived,
       };
     }
     return best;
   }
 
+  /** Conversation and delta start for a request, before its turn is saved. */
+  resolveConversation(options: {
+    userHash: string;
+    agentId: string;
+    messages: Message[];
+    previousResponseId?: string | null;
+    replay?: boolean;
+    responseId?: string;
+  }): { conversationId: string; start: number; forkFrom?: string; archivedTurns?: number } | undefined {
+    const resolved = this.resolve({ ...options, responseId: options.responseId ?? "" });
+    return resolved
+      ? {
+          conversationId: resolved.conversationId,
+          start: resolved.start,
+          ...(resolved.forkFrom ? { forkFrom: resolved.forkFrom } : {}),
+          ...(resolved.archivedTurns ? { archivedTurns: resolved.archivedTurns } : {}),
+        }
+      : undefined;
+  }
+
+  private candidates(
+    record: SessionSave,
+  ): { conversationId: string; start: number; checkpoint?: number } | undefined {
+    return this.resolve({
+      userHash: record.userHash,
+      agentId: record.agentId,
+      responseId: record.responseId,
+      messages: record.messages,
+      previousResponseId: record.previousResponseId,
+      replay: record.replay,
+    });
+  }
+
+  saveCompaction(record: CompactionSave): CompactionRecord {
+    const id = `cmp_${randomUUID().replaceAll("-", "")}`;
+    this.db
+      .prepare(
+        `INSERT INTO compaction (
+          id, conversation_id, user_hash, agent_id, created_at, covered_turns,
+          keep_turns, summarized_messages, summary, before_tokens, after_tokens
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        record.conversationId,
+        record.userHash,
+        record.agentId,
+        record.createdAt,
+        record.coveredTurns,
+        record.keepTurns,
+        record.summarizedMessages,
+        record.summary,
+        record.beforeTokens,
+        record.afterTokens,
+      );
+    return { id, ...record };
+  }
+
+  latestCompaction(conversationId: string, userHash: string): CompactionRecord | null {
+    const row = this.db
+      .query(
+        `SELECT * FROM compaction
+         WHERE conversation_id = ? AND user_hash = ?
+         ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+      )
+      .get(conversationId, userHash) as Record<string, unknown> | null;
+    if (!row) return null;
+    return {
+      id: String(row.id),
+      conversationId: String(row.conversation_id),
+      userHash: String(row.user_hash),
+      agentId: String(row.agent_id),
+      createdAt: Number(row.created_at),
+      coveredTurns: Number(row.covered_turns),
+      keepTurns: Number(row.keep_turns),
+      summarizedMessages: Number(row.summarized_messages),
+      summary: String(row.summary),
+      beforeTokens: Number(row.before_tokens),
+      afterTokens: Number(row.after_tokens),
+    };
+  }
+
   save(record: SessionSave): void {
-    const resume = this.candidates(record);
-    const conversationId = resume?.conversationId ?? record.responseId;
-    const delta = record.messages.slice(resume?.start ?? 0);
+    const resume =
+      record.start !== undefined
+        ? { conversationId: record.conversationId ?? record.responseId, start: record.start }
+        : this.candidates(record);
+    const conversationId = record.conversationId ?? resume?.conversationId ?? record.responseId;
+    const start = resume?.start ?? 0;
+    const delta = record.messages.slice(start);
+    const checkpoint = record.start !== undefined ? (record.previousResponseId && start === 0 ? 1 : 0) : (resume?.checkpoint ?? 0);
     this.db.transaction(() => {
-      this.insertTurn({ ...record, conversationId, checkpoint: resume?.checkpoint ?? 0 }, delta);
+      this.insertTurn({ ...record, conversationId, checkpoint }, delta);
     })();
   }
 
@@ -477,6 +672,84 @@ export class SessionStore {
       text: truncate(String(row.search_text)),
     });
     return [...previous.reverse().map(shape), shape(hit), ...next.map(shape)];
+  }
+
+  conversationMeta(conversationId: string, userHash: string): ConversationMeta | null {
+    const row = this.db
+      .query("SELECT * FROM conversation WHERE id = ? AND user_hash = ?")
+      .get(conversationId, userHash) as Record<string, unknown> | null;
+    if (!row) return null;
+    return {
+      conversationId: String(row.id),
+      archivedTurns: Number(row.archived_turns),
+      ...(row.document_path === null ? {} : { documentPath: String(row.document_path) }),
+    };
+  }
+
+  /**
+   * Moves already-summarized raw turns into a markdown document so the per-conversation
+   * log stays bounded. Only turns covered by the latest compaction are archived, so the
+   * effective context (summary + tail) is unchanged.
+   */
+  archiveRawLogs(options: {
+    conversationId: string;
+    userHash: string;
+    keepTurns: number;
+    documentsDir: string;
+  }): ArchiveResult | null {
+    if (options.keepTurns < 0) return null;
+    const compacted = this.latestCompaction(options.conversationId, options.userHash);
+    if (!compacted || compacted.coveredTurns <= 0) return null;
+
+    const rows = this.db
+      .query(
+        "SELECT id, message FROM chat_log WHERE conversation_id = ? ORDER BY id ASC",
+      )
+      .all(options.conversationId) as { id: number; message: string }[];
+    const units: { id: number; message: Message }[][] = [];
+    for (const row of rows) {
+      const message = JSON.parse(row.message) as Message;
+      const last = units[units.length - 1];
+      if (message.role === "user" || !last) units.push([{ id: row.id, message }]);
+      else last.push({ id: row.id, message });
+    }
+    const archivable = Math.min(units.length - options.keepTurns, compacted.coveredTurns);
+    if (archivable <= 0) return null;
+
+    const archived = units.slice(0, archivable);
+    mkdirSync(options.documentsDir, { recursive: true });
+    const documentPath = join(options.documentsDir, `${options.conversationId}.md`);
+    const body = archived
+      .map((unit) => {
+        const when = new Date(unit[0]!.message.timestamp || Date.now()).toISOString();
+        return `## ${when}\n\n${unit.map((entry) => messageToText(entry.message)).join("\n\n")}`;
+      })
+      .join("\n\n");
+    appendFileSync(
+      documentPath,
+      `${existsSync(documentPath) ? "" : `# Conversation ${options.conversationId}\n\n`}${body}\n\n`,
+      "utf8",
+    );
+
+    const ids = archived.flat().map((entry) => entry.id);
+    this.db.transaction(() => {
+      this.db
+        .prepare(`DELETE FROM chat_log WHERE id IN (${ids.map(() => "?").join(",")})`)
+        .run(...ids);
+      this.db
+        .prepare(
+          `UPDATE conversation SET archived_turns = archived_turns + ?, document_path = ?
+           WHERE id = ? AND user_hash = ?`,
+        )
+        .run(archivable, documentPath, options.conversationId, options.userHash);
+      this.db
+        .prepare(
+          `UPDATE compaction SET covered_turns = MAX(0, covered_turns - ?)
+           WHERE conversation_id = ? AND user_hash = ?`,
+        )
+        .run(archivable, options.conversationId, options.userHash);
+    })();
+    return { archivedTurns: archivable, documentPath };
   }
 
   close(): void {
