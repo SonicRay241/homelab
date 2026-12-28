@@ -101,13 +101,26 @@ const DEFAULT_SOUL = `You are a helpful, direct assistant running inside a pi ag
 Prefer concise, factual answers. Use the tools you are given when they help.
 When the user tells you a durable preference or fact about themselves, save it with the \`server_memory\` tool.`;
 
-async function loadSoul(config: AssistantConfig): Promise<string> {
-  try {
-    const soul = await readFile(join(config.agentDir, "SOUL.md"), "utf8");
-    return soul.trim();
-  } catch {
-    return DEFAULT_SOUL;
+// One snapshot per process: edits to SOUL.md take effect on server restart, including for old chats.
+const soulSnapshots = new Map<string, Promise<string>>();
+
+function loadSoul(config: AssistantConfig): Promise<string> {
+  const path = join(config.agentDir, "SOUL.md");
+  let snapshot = soulSnapshots.get(path);
+  if (!snapshot) {
+    snapshot = readFile(path, "utf8").then(
+      (soul) => soul.trim(),
+      () => DEFAULT_SOUL,
+    );
+    soulSnapshots.set(path, snapshot);
   }
+  return snapshot;
+}
+
+/** Replaces the SOUL prefix of a stored prompt while keeping its frozen memory/skills snapshot. */
+function withSoul(stored: string, soul: string): string {
+  const marker = stored.indexOf(SERVER_TOOL_INSTRUCTIONS);
+  return marker < 0 ? stored : `${soul}\n\n${stored.slice(marker)}`;
 }
 
 async function buildBaseSystemPrompt(
@@ -635,8 +648,9 @@ export async function runResponse(options: RunOptions): Promise<Record<string, u
     throw new RequestError("input is required");
   }
 
-  const baseSystemPrompt =
-    previous?.systemPrompt ?? (await buildBaseSystemPrompt(config, userId, userHash, handoffStore, agentIds));
+  const baseSystemPrompt = previous
+    ? withSoul(previous.systemPrompt, await loadSoul(config))
+    : await buildBaseSystemPrompt(config, userId, userHash, handoffStore, agentIds);
   const instructions = [normalized.rawInstructions, ...converted.instructions].filter(Boolean).join("\n\n");
   const systemPrompt = instructions
     ? `${baseSystemPrompt}\n\n# Client instructions\n${instructions}`

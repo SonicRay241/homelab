@@ -48,6 +48,9 @@ client ──Bearer sk-...──> assistant :8787
   in `BASEDIR/handoffs.db` (table `handoff`), scoped by recipient user id and agent, and are also
   available over HTTP.
 - SOUL prompt, memory, and skills are scoped per agent (`BASEDIR/agent/<agent>/users/<user>/`).
+- `SOUL.md` is read once per process and applied to every request, including continued conversations.
+  Editing it takes effect after a server/container restart; the frozen memory snapshot of old
+  conversations is kept as-is.
 
 ## Setup
 
