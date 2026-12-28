@@ -1,5 +1,5 @@
 import { afterAll, afterEach, describe, expect, it } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Model } from "@mariozechner/pi-ai";
@@ -809,5 +809,68 @@ describe("replayed transcripts", () => {
     const output = Array.isArray(response.output) ? (response.output as Record<string, unknown>[]) : [];
     const calls = output.filter((item) => item.type === "function_call").map((item) => item.call_id);
     expect(calls).toEqual(["call_new"]);
+  });
+});
+
+describe("SOUL.md hot swap", () => {
+  async function firstTurn(
+    run: typeof runResponse,
+    config: AssistantConfig,
+    sessions: SessionStore,
+    handoffs: HandoffStore,
+    body: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    return run({
+      config,
+      model,
+      requestedModel: "default",
+      userId: "alice",
+      userHash: "hash",
+      sessionStore: sessions,
+      handoffStore: handoffs,
+      agentIds: ["default"],
+      knownUsers: [],
+      mcpTools: [],
+      body,
+      trace: "no",
+    });
+  }
+
+  function systemPromptSent(): string {
+    const sent = captured.at(-1)?.messages as Record<string, unknown>[];
+    return String(sent.find((message) => message.role === "system")?.content ?? "");
+  }
+
+  it("keeps the startup SOUL for the process and swaps it in after a restart", async () => {
+    const { config, sessions, handoffs } = await setup();
+    await writeFile(join(config.agentDir, "SOUL.md"), "You are v1.", "utf8");
+
+    const first = await firstTurn(runResponse, config, sessions, handoffs, {
+      input: [{ type: "message", role: "user", content: "hi" }],
+    });
+    expect(systemPromptSent()).toContain("You are v1.");
+
+    await writeFile(join(config.agentDir, "SOUL.md"), "You are v2.", "utf8");
+    await mkdir(join(config.agentDir, "users", "hash", "memories"), { recursive: true });
+    await writeFile(join(config.agentDir, "users", "hash", "memories", "MEMORY.md"), "late memory", "utf8");
+    const continued = {
+      previous_response_id: first.id,
+      input: [{ type: "message", role: "user", content: "again" }],
+    };
+
+    await firstTurn(runResponse, config, sessions, handoffs, continued);
+    expect(systemPromptSent()).toContain("You are v1.");
+    expect(systemPromptSent()).not.toContain("You are v2.");
+
+    // A fresh module instance models a process restart: same database, new SOUL snapshot.
+    const restartedPath: string = "../src/runner.ts?restart=1";
+    const { runResponse: restarted } = (await import(restartedPath)) as { runResponse: typeof runResponse };
+    await firstTurn(restarted, config, sessions, handoffs, continued);
+    const prompt = systemPromptSent();
+    expect(prompt).toContain("You are v2.");
+    expect(prompt).not.toContain("You are v1.");
+    expect(prompt).toContain("server_session_search");
+    expect(prompt).not.toContain("late memory");
+    expect(sessions.get(String(first.id), "hash")?.systemPrompt).toContain("You are v1.");
   });
 });
