@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import type { InfisicalClient, SecretEntry } from "../src/auth/infisical.ts";
-import { OpenwebuiDirectory } from "../src/auth/openwebui.ts";
+import { isTemporaryChat, OpenwebuiDirectory } from "../src/auth/openwebui.ts";
 
 class FakeClient implements InfisicalClient {
   paths: Record<string, SecretEntry[]> = {};
@@ -24,6 +24,16 @@ function client(): FakeClient {
   };
   return fake;
 }
+
+describe("isTemporaryChat", () => {
+  it("recognizes temporary and legacy local chat ids", () => {
+    expect(isTemporaryChat("temporary:abc:1234")).toBe(true);
+    expect(isTemporaryChat("local:xyz")).toBe(true);
+    expect(isTemporaryChat("d4f1c1e0-1234-4567-89ab-1234567890ab")).toBe(false);
+    expect(isTemporaryChat("")).toBe(false);
+    expect(isTemporaryChat(null)).toBe(false);
+  });
+});
 
 describe("OpenwebuiDirectory", () => {
   it("loads the shared key and case-insensitive email mappings", async () => {

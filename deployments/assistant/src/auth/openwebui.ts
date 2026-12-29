@@ -4,6 +4,14 @@ import type { InfisicalClient } from "./infisical.ts";
 /** Header Open WebUI sends when ENABLE_FORWARD_USER_INFO_HEADERS=true. */
 export const OWUI_EMAIL_HEADER = "x-openwebui-user-email";
 
+/** Header carrying the Open WebUI chat id (sent with forwarded user info). */
+export const OWUI_CHAT_ID_HEADER = "x-openwebui-chat-id";
+
+/** True when the chat id marks an unsaved Open WebUI chat (`temporary:` now, `local:` legacy). */
+export function isTemporaryChat(chatId: string | null | undefined): boolean {
+  return typeof chatId === "string" && (chatId.startsWith("temporary:") || chatId.startsWith("local:"));
+}
+
 export interface OpenwebuiConfig {
   /** Infisical secret name holding the shared Open WebUI API key. */
   keySecret: string;

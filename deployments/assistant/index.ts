@@ -9,7 +9,7 @@ import {
 } from "./src/compaction.ts";
 import { modelMetadata } from "./src/model.ts";
 import { createInfisicalClient } from "./src/auth/infisical.ts";
-import { OpenwebuiDirectory, OWUI_EMAIL_HEADER } from "./src/auth/openwebui.ts";
+import { isTemporaryChat, OpenwebuiDirectory, OWUI_CHAT_ID_HEADER, OWUI_EMAIL_HEADER } from "./src/auth/openwebui.ts";
 import { keyHash, requestToken, UserRegistry } from "./src/auth/users.ts";
 import { isUserAllowed, loadConfig } from "./src/config.ts";
 import { isRecord } from "./src/guards.ts";
@@ -514,6 +514,12 @@ async function handleRequest(request: Request, url: URL, requestTelemetry: Reque
     if (!sessionStore) return apiError(`No session store for agent ${agent.id}`, 500, "server_error");
     const trace = parseTraceMode(request.headers.get("x-pi-trace"));
     const body = chat ? chatRequestToResponses(parsed) : parsed;
+    // Open WebUI temporary chats are unsaved there, so keep them out of the assistant session DB too.
+    // Skills and memory live in per-user files and stay available across chats.
+    const owuiChatId =
+      request.headers.get(OWUI_CHAT_ID_HEADER) ??
+      (isRecord(parsed.metadata) && typeof parsed.metadata.chat_id === "string" ? parsed.metadata.chat_id : "");
+    if (owuiPath && isTemporaryChat(owuiChatId)) body.store = false;
     const mcpTools = mcpConnections.get(agent.id)?.tools ?? [];
 
     if (body.stream === true) {
