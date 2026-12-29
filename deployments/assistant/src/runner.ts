@@ -313,6 +313,8 @@ export class ResponseEmitter {
   incomplete = false;
 
   private message?: { id: string; text: string; index: number };
+  /** What produced the last chunk in the open message: text or a trace block. */
+  private messageTail?: "text" | "trace";
   private reasoning?: { id: string; text: string; index: number; item: OutputItem };
   private readonly serverToolArgs = new Map<string, unknown>();
   private readonly createdAt = Math.floor(Date.now() / 1000);
@@ -405,6 +407,18 @@ export class ResponseEmitter {
     const message = this.message;
     this.message = undefined;
     if (!message || !message.text) return;
+    // Traces close with a single newline between blocks; restore the blank line at the end.
+    if (this.messageTail === "trace") {
+      message.text += "\n";
+      this.sse?.send("response.output_text.delta", {
+        item_id: message.id,
+        output_index: message.index,
+        content_index: 0,
+        delta: "\n",
+        logprobs: [],
+      });
+    }
+    this.messageTail = undefined;
     const item = outputTextItem(message.id, message.text);
     this.output.push(item);
     const part = item.content?.[0];
@@ -502,13 +516,18 @@ export class ResponseEmitter {
     const message = this.ensureMessageItem();
     const prefix = !message.text
       ? ""
-      : message.text.endsWith("\n\n")
+      : this.messageTail === "trace"
         ? ""
-        : message.text.endsWith("\n")
-          ? "\n"
-          : "\n\n";
-    const delta = `${prefix}${trace}\n\n`;
+        : message.text.endsWith("\n\n")
+          ? ""
+          : message.text.endsWith("\n")
+            ? "\n"
+            : "\n\n";
+    // Blocks end with one newline: sequential traces stack on consecutive lines, and the
+    // next text delta adds the blank line separator.
+    const delta = `${prefix}${trace}\n`;
     message.text += delta;
+    this.messageTail = "trace";
     this.sse?.send("response.output_text.delta", {
       item_id: message.id,
       output_index: message.index,
@@ -541,12 +560,14 @@ export class ResponseEmitter {
         }
         if (update.type !== "text_delta") return;
         const message = this.ensureMessageItem();
-        message.text += update.delta;
+        const delta = this.messageTail === "trace" ? `\n${update.delta}` : update.delta;
+        message.text += delta;
+        this.messageTail = "text";
         this.sse?.send("response.output_text.delta", {
           item_id: message.id,
           output_index: message.index,
           content_index: 0,
-          delta: update.delta,
+          delta,
           logprobs: [],
         });
         return;

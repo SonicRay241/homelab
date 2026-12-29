@@ -178,4 +178,60 @@ describe("trace mode", () => {
     expect(response.output_text).toContain("</details>");
     expect(response.output).toHaveLength(1);
   });
+
+  it("separates sequential OpenWebUI details blocks with a single newline", () => {
+    const sse = fakeSse();
+    const emitter = new ResponseEmitter({
+      id: "resp_seq",
+      model: "default",
+      instructions: "",
+      tools: [],
+      toolChoice: "auto",
+      parallelToolCalls: true,
+      temperature: 1,
+      topP: 1,
+      store: false,
+      metadata: {},
+      reasoningEffort: "off",
+      clientToolNames: new Set(),
+      trace: "openwebui",
+      sse: sse.writer,
+    });
+    emitter.start();
+    emitter.onEvent({
+      type: "message_update",
+      message: assistant([{ type: "text", text: "Calling" }]),
+      assistantMessageEvent: { type: "text_delta", delta: "Calling" } as never,
+    });
+    for (const id of ["call_1", "call_2"]) {
+      emitter.onEvent({
+        type: "tool_execution_start",
+        toolCallId: id,
+        toolName: "server_read",
+        args: { path: id },
+      });
+      emitter.onEvent({
+        type: "tool_execution_end",
+        toolCallId: id,
+        toolName: "server_read",
+        result: { content: [{ type: "text", text: `out-${id}` }] },
+        isError: false,
+      });
+    }
+    emitter.onEvent({
+      type: "message_update",
+      message: assistant([{ type: "text", text: "Done" }], "stop"),
+      assistantMessageEvent: { type: "text_delta", delta: "Done" } as never,
+    });
+    emitter.onEvent({
+      type: "message_end",
+      message: assistant([{ type: "text", text: "Done" }], "stop"),
+    });
+
+    const response = emitter.complete() as { output_text: string };
+    expect(response.output_text).toContain("Calling\n\n<details");
+    expect(response.output_text).toContain("</details>\n<details");
+    expect(response.output_text).not.toContain("</details>\n\n<details");
+    expect(response.output_text).toContain("</details>\n\nDone");
+  });
 });
