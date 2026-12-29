@@ -9,6 +9,7 @@ import {
 } from "./src/compaction.ts";
 import { modelMetadata } from "./src/model.ts";
 import { createInfisicalClient } from "./src/auth/infisical.ts";
+import { OpenwebuiDirectory, OWUI_EMAIL_HEADER } from "./src/auth/openwebui.ts";
 import { keyHash, requestToken, UserRegistry } from "./src/auth/users.ts";
 import { isUserAllowed, loadConfig } from "./src/config.ts";
 import { isRecord } from "./src/guards.ts";
@@ -38,9 +39,11 @@ const mcpConnections = new Map<string, McpAgentConnection>();
 for (const agent of agents) mcpConnections.set(agent.id, await loadAgentMcp(agent.dir));
 const sessionStores = new Map(agents.map((agent) => [agent.id, new SessionStore(sessionFile(agent.config))]));
 const handoffStore = new HandoffStore(handoffFile(baseConfig));
-const registry = new UserRegistry(createInfisicalClient(baseConfig.infisical), baseConfig.refreshMs, baseConfig.staticKeys);
+const infisical = createInfisicalClient(baseConfig.infisical);
+const registry = new UserRegistry(infisical, baseConfig.refreshMs, baseConfig.staticKeys);
+const openwebui = new OpenwebuiDirectory(infisical, baseConfig.refreshMs);
 
-await registry.start();
+await Promise.all([registry.start(), openwebui.start()]);
 
 const CORS: Record<string, string> = {
   "access-control-allow-origin": "*",
@@ -96,6 +99,7 @@ function requireAgentFromQuery(url: URL, userId: string): AgentDefinition | Resp
 }
 
 function routeFor(path: string): string {
+  if (path.startsWith("/openwebui/")) return `/openwebui${routeFor(path.slice("/openwebui".length))}`;
   if (path === "/health" || path === "/") return path;
   if (path === "/models" || path === "/v1/models") return "/v1/models";
   if (path === "/responses" || path === "/v1/responses") return "/v1/responses";
@@ -246,24 +250,54 @@ const server = Bun.serve({
 });
 
 async function handleRequest(request: Request, url: URL, requestTelemetry: RequestTelemetry): Promise<Response> {
-  const path = url.pathname.replace(/\/+$/, "") || "/";
+  const rawPath = url.pathname.replace(/\/+$/, "") || "/";
+  const owuiPath = rawPath === "/openwebui" || rawPath.startsWith("/openwebui/");
+  const path = owuiPath ? rawPath.slice("/openwebui".length) || "/" : rawPath;
 
   if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
   if (path === "/health") {
-    return json({ ok: true, authReady: registry.ready, users: registry.size, agents: agents.map((agent) => agent.id) });
+    return json({
+      ok: true,
+      authReady: registry.ready,
+      users: registry.size,
+      owuiReady: openwebui.ready,
+      agents: agents.map((agent) => agent.id),
+    });
   }
   if (path === "/") {
     return json({
       name: "pi-assistant",
-      endpoints: ["/v1/responses", "/v1/responses/compact", "/v1/chat/completions", "/v1/models", "/v1/handoffs"],
+      endpoints: [
+        "/v1/responses",
+        "/v1/responses/compact",
+        "/v1/chat/completions",
+        "/v1/models",
+        "/v1/handoffs",
+        "/openwebui/v1/responses",
+      ],
     });
   }
 
-  if (!registry.ready) return apiError("Service Unavailable: authentication backend not ready", 503, "service_unavailable");
   const token = requestToken(request);
-  const userId = registry.resolve(token);
-  if (!userId) return apiError("Missing or invalid API key", 401, "invalid_api_key");
-  const userHash = keyHash(token);
+  let userId: string | null;
+  let userHash: string;
+  if (owuiPath) {
+    if (!openwebui.ready) {
+      return apiError("Service Unavailable: Open WebUI bridge not ready", 503, "service_unavailable");
+    }
+    if (!openwebui.isSharedKey(token)) return apiError("Missing or invalid Open WebUI key", 401, "invalid_api_key");
+    const email = request.headers.get(OWUI_EMAIL_HEADER) ?? "";
+    userId = email ? openwebui.userForEmail(email) : null;
+    if (!userId) return apiError("Missing or unmapped Open WebUI user", 401, "invalid_api_key");
+    // OWUI shares one key across users: scope storage by the mapped user instead of the token,
+    // and reuse their direct-API key hash so sessions, memory and workspaces stay shared.
+    userHash = registry.hashFor(userId) ?? keyHash(`openwebui:${userId}`);
+  } else {
+    if (!registry.ready) return apiError("Service Unavailable: authentication backend not ready", 503, "service_unavailable");
+    userId = registry.resolve(token);
+    if (!userId) return apiError("Missing or invalid API key", 401, "invalid_api_key");
+    userHash = keyHash(token);
+  }
   requestTelemetry.span.setAttributes({ "assistant.key_hash": userHash, "assistant.username": userId });
   const allowedAgents = agents.filter((agent) => isUserAllowed(agent.config, userId));
   const allowedAgentIds = allowedAgents.map((agent) => agent.id);
@@ -570,6 +604,7 @@ async function shutdown(signal: string): Promise<void> {
   stopping = true;
   console.log(`pi-assistant ${signal} received, shutting down`);
   registry.stop();
+  openwebui.stop();
   for (const store of sessionStores.values()) store.close();
   handoffStore.close();
   server.stop();

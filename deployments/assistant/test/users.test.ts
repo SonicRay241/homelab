@@ -27,6 +27,8 @@ describe("UserRegistry", () => {
     expect(registry.resolve("key-mifu-0123456789")).toBe("Mifu");
     expect(registry.resolve("key-ray-0123456789")).toBe("Ray");
     expect(registry.resolve("unknown")).toBeNull();
+    expect(registry.hashFor("Mifu")).toBe(hashToken("key-mifu-0123456789").slice(0, 16));
+    expect(registry.hashFor("nobody")).toBeNull();
   });
 
   it("keeps the last known good set when a refresh fails or is empty", async () => {

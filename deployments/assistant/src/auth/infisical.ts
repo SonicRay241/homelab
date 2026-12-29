@@ -9,7 +9,7 @@ export type SecretEntry = {
 };
 
 export type InfisicalClient = {
-  listSecrets(): Promise<SecretEntry[]>;
+  listSecrets(secretPath?: string): Promise<SecretEntry[]>;
 };
 
 const TIMEOUT_MS = 10_000;
@@ -60,11 +60,11 @@ export function createInfisicalClient(cfg: InfisicalConfig): InfisicalClient {
     return login();
   }
 
-  async function fetchSecrets(retryOnUnauthorized: boolean): Promise<SecretEntry[]> {
+  async function fetchSecrets(retryOnUnauthorized: boolean, secretPath: string): Promise<SecretEntry[]> {
     const query = new URLSearchParams({
       workspaceId: cfg.projectId,
       environment: cfg.environment,
-      secretPath: cfg.secretPath,
+      secretPath,
     });
     const res = await fetch(`${cfg.baseUrl}/api/v3/secrets/raw?${query}`, {
       headers: { authorization: `Bearer ${await accessToken()}` },
@@ -73,7 +73,7 @@ export function createInfisicalClient(cfg: InfisicalConfig): InfisicalClient {
 
     if (res.status === 401 && retryOnUnauthorized) {
       cached = null;
-      return fetchSecrets(false);
+      return fetchSecrets(false, secretPath);
     }
     if (!res.ok) throw new Error(`Infisical secrets request failed: HTTP ${res.status} ${await errorSnippet(res)}`);
 
@@ -90,5 +90,5 @@ export function createInfisicalClient(cfg: InfisicalConfig): InfisicalClient {
     return secrets;
   }
 
-  return { listSecrets: () => fetchSecrets(true) };
+  return { listSecrets: (secretPath = cfg.secretPath) => fetchSecrets(true, secretPath) };
 }

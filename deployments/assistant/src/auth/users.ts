@@ -59,6 +59,14 @@ export class UserRegistry {
     return this.users.get(hashToken(token)) ?? null;
   }
 
+  /** Short key hash of a user's registered key, so alternate auth paths share storage. */
+  hashFor(userId: string): string | null {
+    for (const [full, name] of this.users) {
+      if (name === userId) return full.slice(0, 16);
+    }
+    return null;
+  }
+
   /** Replace the key set atomically. Throws on an empty result without touching current users. */
   async refresh(): Promise<number> {
     const secrets = await this.client.listSecrets();

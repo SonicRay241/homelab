@@ -92,6 +92,27 @@ Infisical secret values, model = an agent id from `/v1/models` (for example `def
 default agent's backend `MODEL`/`MODEL_ALIASES` are also accepted as `model` values for
 compatibility, but only agent ids are listed.
 
+### Open WebUI bridge
+
+Open WebUI authenticates users itself, so it can call a separate prefix where it sends one shared
+key and identifies the user by email:
+
+- Set `ENABLE_FORWARD_USER_INFO_HEADERS=true` on Open WebUI (adds `X-OpenWebUI-User-Email` to
+  requests to external connections).
+- Base URL `http://<host>:8787/openwebui/v1`, API key = the shared key (the `owui-key` secret in
+  Infisical path `/`).
+- Infisical path `/owui-mapping` holds one secret per user: name = Open WebUI email, value = the
+  assistant user id (same user id as the `users` secrets).
+- The bridge accepts only `/openwebui/v1/responses`, `/openwebui/v1/models`, and the other
+  `/v1/*` routes. Unknown or missing email headers get `401`; requests fail closed with `503` until
+  the key and mapping load.
+- Sessions, memory and workspaces are scoped to the mapped user id, so they match the user's
+  direct-API usage.
+
+The shared key and mapping are refreshed with `TOKEN_REFRESH_MS`; a failed refresh keeps the
+previous values. The `owui-key` secret lives in path `/`, separate from the user keys in
+`INFISICAL_SECRET_PATH`.
+
 ## Per-agent overrides
 
 `BASEDIR/agent/<agent>/config.yaml` may override any of:
