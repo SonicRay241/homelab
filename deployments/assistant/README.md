@@ -614,6 +614,57 @@ File tools reject paths that resolve outside the workspace. `server_bash` is a w
 not a filesystem sandbox: it can still reach other paths the process can read. Server secrets are
 not passed in its environment.
 
+## Bots
+
+A bot instance connects a chat platform to the API as a separate process (`bot.ts`), not part of
+the main server.
+
+```
+BOT_MODE=discord                 # adapter to use
+BOT_TOKEN=...                    # platform bot token
+BOT_AGENT=<agent id>             # which pi-assistant agent handles the chat
+BOT_AGENT_API_URL=http://pi-assistant:8787
+BOT_AGENT_API_KEY=...            # shared key; the API also accepts it as a client key
+BOT_AGENT_USER=bot               # optional user id the shared key maps to
+BOT_HISTORY_LIMIT=20             # previous messages loaded for context
+OWNER_ID=<platform user id>      # runs admin commands; empty disables them
+BOT_COMMAND_PREFIX=!             # prefix for admin commands
+BOT_CONTEXT_HOURS=24             # per-channel context window in hours
+BOT_STATE_FILE=                  # links/allowlist/conversations (default $BASEDIR/bot/<mode>.json)
+```
+
+In a guild the bot only answers messages that **mention it**; direct messages are always answered.
+This is what the adapter sets as `mentionsBot`/`isDm` on inbound messages.
+
+The bot sends each inbound message to `/v1/responses` with the agent's `bot_*` client tools and
+executes them inline: `bot_history` reads the previous n messages of a chat, `bot_send` posts a
+message (optionally with file attachments as text, base64, or a URL), `bot_edit` edits one, and
+`bot_decide` tells the bot whether to reply to the original text, keep working first (with an
+optional short progress note), or ignore it. Only decisions and text reach the chat; reasoning,
+tool calls, and traces are stripped. Messages arriving in the same chat while a turn is active are
+injected as steering into that turn instead of starting another one.
+
+Context is per channel: the prompt carries the channel's last `BOT_CONTEXT_HOURS` (24h) of messages
+as the main conversation, plus a non-authoritative note with the last `BOT_HISTORY_LIMIT` (20)
+messages, labelled as possibly irrelevant. Another channel's history is never included unless the
+agent fetches it with `bot_history`.
+
+Per-chat conversation: each chat has a conversation key (its chat id by default) and the bot
+continues that key's last response, so channels stay separate by default. `!conv <key>` shares a
+key between chats to carry context across them, `!conv reset` returns to the chat id. An allowed
+user with no `!link` runs as a temporary chat: turns are not persisted (`store: false`) and no
+conversation chain is kept, while the same per-channel context window still applies.
+
+Admin commands (owner only unless noted): `!help`, `!whoami`, `!link <pi-user>` (self-link),
+`!link <platform-id> <pi-user>` (owner), `!unlink [platform-id]`, `!allow <platform-id> [guild-id]`,
+`!deny <platform-id> [guild-id]`, `!allowlist`, `!conv <key>|reset`. `!allow` without a guild id is
+global; with a guild id it allowlists the user only in that guild. An empty allowlist allows
+everyone; otherwise the sender must be listed globally or for the message's guild.
+
+A new platform adapter implements `BotAdapter` in `src/bot/types.ts`; the shared runtime in
+`src/bot/core.ts` is platform-agnostic. Discord requires the Message Content privileged intent to
+be enabled in the Developer Portal.
+
 ## Notes / limits
 
 - Transcripts and response ids persist in `BASEDIR/agent/<agent>/sessions.db`; memory files,

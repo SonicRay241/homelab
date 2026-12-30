@@ -19,6 +19,9 @@ services:
       - INFISICAL_PROJECT_ID=${INFISICAL_PROJECT_ID}
       - INFISICAL_SECRET_PATH=${INFISICAL_SECRET_PATH}
       - TOKEN_REFRESH_MS=${TOKEN_REFRESH_MS:-60000}
+      # Shared bot key, accepted as a client key for the bot instance.
+      - BOT_AGENT_API_KEY=${BOT_AGENT_API_KEY:-}
+      - BOT_AGENT_USER=${BOT_AGENT_USER:-bot}
       # Optional: OTLP/HTTP collector base URL, e.g. http://otel-collector:4318
       - OTEL_EXPORTER_OTLP_ENDPOINT=${OTEL_EXPORTER_OTLP_ENDPOINT:-}
       - OTEL_SERVICE_NAME=${OTEL_SERVICE_NAME:-pi-assistant}
@@ -39,6 +42,36 @@ services:
           memory: 192M
         reservations:
           memory: 64M
+
+  pi-assistant-bot:
+    image: theta:5000/deployments/pi-assistant:latest
+    restart: unless-stopped
+    pull_policy: always
+    depends_on:
+      - pi-assistant
+    command: ["bun", "run", "bot.ts"]
+    environment:
+      # Bot instance: connects a platform (discord now) to the API above.
+      - BOT_MODE=${BOT_MODE:-discord}
+      - BOT_TOKEN=${BOT_TOKEN}
+      - BOT_AGENT=${BOT_AGENT:-default}
+      - BOT_AGENT_API_URL=${BOT_AGENT_API_URL:-http://pi-assistant:8787}
+      - BOT_AGENT_API_KEY=${BOT_AGENT_API_KEY}
+      - BOT_HISTORY_LIMIT=${BOT_HISTORY_LIMIT:-20}
+      - OWNER_ID=${OWNER_ID:-}
+      - BOT_COMMAND_PREFIX=${BOT_COMMAND_PREFIX:-!}
+      - BOT_CONTEXT_HOURS=${BOT_CONTEXT_HOURS:-24}
+      - BOT_STATE_FILE=${BOT_STATE_FILE:-/data/bot/discord.json}
+    volumes:
+      - pi_assistant_data:/data
+    networks:
+      - default
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+        reservations:
+          memory: 32M
 
 volumes:
   pi_assistant_data:

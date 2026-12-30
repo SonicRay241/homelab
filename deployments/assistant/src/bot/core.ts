@@ -1,0 +1,342 @@
+import type { AgentTool } from "@mariozechner/pi-agent-core";
+import { isRecord } from "../guards.ts";
+import { handleAdminCommand, isCommand } from "./admin.ts";
+import { BotStateStore } from "./store.ts";
+import { botToolDescriptors, botTools, describeChat, executeBotTool } from "./tools.ts";
+import type { BotAdapter, BotConfig, BotMessage, BotSend } from "./types.ts";
+
+const MAX_REPLY_CHARS = 2_000;
+const MAX_PROGRESS_CHARS = 280;
+const MAX_ROUNDS = 16;
+
+/** True when a message should be handled by this bot at all. */
+function addressedToBot(message: BotMessage): boolean {
+  return message.isDm === true || message.mentionsBot === true;
+}
+
+function botInstructions(mode: string, chatId: string, conversationKey: string): string {
+  return `You are answering inside a chat bot (${mode}), not a CLI.
+Only your text replies and \`bot_\` tool calls are visible to the chat: tool calls, reasoning, and traces are stripped.
+Decide with \`bot_decide\` what to do with the triggering message:
+- reply: answer the original text now, with \`text\`;
+- continue: keep working on the task first (the turn continues), optionally leave a short \`note\` shown as a progress update;
+- ignore: do nothing.
+Use \`bot_history\` with chat_id ${chatId} when you need older messages from this chat for context, and \`bot_send\` only to post somewhere else.
+This chat's conversation key is ${conversationKey}; turns in it are grouped by that key.
+Context is per channel: never mix another channel's history unless you fetch it explicitly with \`bot_history\`.`;
+}
+
+/** Formats one message line for the channel transcript. */
+function transcriptLine(message: BotMessage): string {
+  const stamp = new Date(message.timestamp).toISOString();
+  return `[${stamp}] ${message.authorName} (${message.authorId}): ${message.text}`;
+}
+
+/** Human-readable duration for the context window, e.g. 24h. */
+function hoursLabel(hours: number): string {
+  return `${hours}h`;
+}
+
+function clipText(text: string, limit: number): string {
+  const chars = Array.from(text);
+  return chars.length > limit ? `${chars.slice(0, limit).join("")}…` : text;
+}
+
+interface ActiveTurn {
+  turn: number;
+  /** Progress message id posted/edited for this turn, if any. */
+  progressId: string | null;
+  /** Same-chat messages received while this turn is running. */
+  steering: BotMessage[];
+  aborted: boolean;
+}
+
+/** Per-channel hybrid context: a time window as the main conversation plus recent lines. */
+export interface ChannelContext {
+  window: BotMessage[];
+  recent: BotMessage[];
+}
+
+/** Splits channel history into the time window and the last `recentCount` messages. */
+export function splitContext(
+  messages: BotMessage[],
+  now: number,
+  contextHours: number,
+  recentCount: number,
+): ChannelContext {
+  const cutoff = now - contextHours * 3_600_000;
+  const window = messages.filter((message) => message.timestamp >= cutoff);
+  const recent = messages.slice(-Math.max(0, recentCount));
+  return { window, recent };
+}
+
+/** Extra context block injected into the user's latest prompt; may be irrelevant. */
+export function recentContextNote(recent: BotMessage[]): string {
+  if (!recent.length) return "";
+  return (
+    `[extra context] Last ${recent.length} messages in this channel (most recent last). ` +
+    `This context may or may not be relevant to the current prompt:\n${recent.map(transcriptLine).join("\n")}`
+  );
+}
+
+export interface BotRuntime {
+  readonly config: BotConfig;
+  readonly adapter: BotAdapter;
+  readonly store: BotStateStore;
+  start(): Promise<void>;
+  stop(): Promise<void>;
+  /** Tools handed to the upstream agent through the API, prefixed `bot_`. */
+  tools: AgentTool[];
+}
+
+interface ToolCallItem {
+  callId: string;
+  name: string;
+  args: Record<string, unknown>;
+}
+
+/**
+ * Shared binding between a chat platform (discord, telegram, ...) and the main
+ * pi-assistant API. The bot is a thin client: it turns inbound chat messages
+ * into `/v1/responses` requests and executes the `bot_*` client tools the
+ * upstream agent calls. Mentions (or DMs) address the bot; same-chat messages
+ * during an active turn steer that turn instead of starting a second one.
+ */
+export function createBotRuntime(config: BotConfig, adapter: BotAdapter): BotRuntime {
+  const active = new Map<string, ActiveTurn>();
+  const queue = new Map<string, BotMessage[]>();
+  const store = new BotStateStore(config.stateFile);
+  let turnCounter = 0;
+
+  const send = async (chatId: string, message: BotSend): Promise<string | null> => {
+    const text = clipText(message.text, MAX_REPLY_CHARS);
+    return adapter.send(chatId, { ...message, text });
+  };
+
+  const tools = botTools({ adapter, send, maxHistory: config.historyLimit });
+
+  const postProgress = async (turn: ActiveTurn, chatId: string, note: string): Promise<void> => {
+    const text = clipText(note, MAX_PROGRESS_CHARS);
+    if (turn.progressId && adapter.edit) {
+      const edited = await adapter.edit(chatId, turn.progressId, text).catch(() => false);
+      if (edited) return;
+    }
+    const id = await send(chatId, { text }).catch(() => null);
+    if (id) turn.progressId = id;
+  };
+
+  /** Executes the `bot_*` client tools a response asked for and returns their outputs. */
+  const runToolCalls = async (
+    calls: ToolCallItem[],
+    turn: ActiveTurn,
+    chatId: string,
+    replyTo: string,
+  ): Promise<{ outputs: Record<string, unknown>[]; finished: boolean; replied: boolean }> => {
+    const outputs: Record<string, unknown>[] = [];
+    let finished = false;
+    let replied = false;
+    for (const call of calls) {
+      if (call.name === "bot_decide") {
+        const action = call.args.action;
+        if (action === "reply" && typeof call.args.text === "string" && call.args.text.trim()) {
+          await send(chatId, {
+            text: call.args.text,
+            replyTo,
+            ...(Array.isArray(call.args.attachments) ? { attachments: call.args.attachments } : {}),
+          }).catch(() => null);
+          replied = true;
+          finished = true;
+        } else if (action === "continue") {
+          const note = typeof call.args.note === "string" ? call.args.note.trim() : "";
+          if (note) await postProgress(turn, chatId, note).catch(() => undefined);
+        } else if (action === "ignore") {
+          finished = true;
+        }
+        outputs.push({ type: "function_call_output", call_id: call.callId, output: JSON.stringify({ success: true }) });
+        continue;
+      }
+      const output = (await executeBotTool(tools, call.name, call.args).catch(() => null)) ?? {
+        content: [{ type: "text", text: JSON.stringify({ success: false, error: "unknown bot tool" }) }],
+      };
+      const text = output.content
+        .flatMap((part) => (part.type === "text" ? [part.text] : []))
+        .join("\n");
+      outputs.push({ type: "function_call_output", call_id: call.callId, output: text });
+    }
+    return { outputs, finished, replied };
+  };
+
+  const parseResponse = (data: unknown): { text: string; calls: ToolCallItem[] } => {
+    let text = "";
+    const calls: ToolCallItem[] = [];
+    if (!isRecord(data)) return { text, calls };
+    for (const item of Array.isArray(data.output) ? data.output : []) {
+      if (!isRecord(item)) continue;
+      if (item.type === "message" && Array.isArray(item.content)) {
+        for (const part of item.content) {
+          if (isRecord(part) && part.type === "output_text" && typeof part.text === "string") text += part.text;
+        }
+      } else if (item.type === "function_call" && typeof item.name === "string" && item.name.startsWith("bot_")) {
+        let args: Record<string, unknown> = {};
+        try {
+          const parsed: unknown = JSON.parse(typeof item.arguments === "string" ? item.arguments || "{}" : "{}");
+          if (isRecord(parsed)) args = parsed;
+        } catch {
+          args = {};
+        }
+        calls.push({ callId: String(item.call_id ?? item.id ?? ""), name: item.name, args });
+      }
+    }
+    return { text, calls };
+  };
+
+  /** Runs one queued message as a bot turn against the main API. */
+  const runTurn = async (message: BotMessage): Promise<void> => {
+    const chatId = message.chatId;
+    const chatState = store.chat(chatId);
+    // Unmapped whitelisted users run as a temp chat: no persisted chain.
+    const mapped = store.linkedUser(message.authorId) !== undefined;
+    const history = await adapter.history(chatId, 100).catch(() => [] as BotMessage[]);
+    // Exclude the triggering message; it is the user prompt itself.
+    const previous = history.filter((entry) => entry.id !== message.id);
+    const context = splitContext(previous, Date.now(), config.contextHours, config.historyLimit);
+    const turn: ActiveTurn = { turn: ++turnCounter, progressId: null, steering: [], aborted: false };
+    active.set(chatId, turn);
+
+    // Mapped users keep a per-conversation response chain; unmapped use a temp chat.
+    // Temp chat for unmapped users: no persisted conversation chain at all.
+    let previousResponseId = mapped ? (store.lastResponse(chatState.conversationKey) ?? undefined) : undefined;
+    const recentNote = recentContextNote(context.recent);
+    const firstInput = [
+      {
+        role: "user",
+        content:
+          `[bot ${config.mode} chat ${chatId} conversation ${chatState.conversationKey}] ` +
+          `${message.authorName} (${message.authorId}) wrote:\n${message.text}\n\n` +
+          `Channel conversation from the last ${hoursLabel(config.contextHours)} (oldest first):\n${describeChat(context.window)}` +
+          (recentNote ? `\n\n${recentNote}` : ""),
+      },
+    ];
+
+    let pending: unknown[] = firstInput;
+    let replied = false;
+    let finished = false;
+    let lastText = "";
+
+    try {
+      for (let round = 0; round < MAX_ROUNDS && !finished; round++) {
+        if (turn.aborted) return;
+        const input = [...pending];
+        // Same-chat messages that arrived mid-turn steer the next round.
+        if (turn.steering.length) {
+          const steering = turn.steering
+            .splice(0)
+            .map((entry) => `${entry.authorName} (${entry.authorId}): ${entry.text}`);
+          input.push({
+            role: "user",
+            content: `[steering] New messages in this chat while you work:\n${steering.join("\n")}`,
+          });
+        }
+        const response = await fetch(`${config.apiUrl}/v1/responses`, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${config.apiKey}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            model: config.agent,
+            input,
+            tools: botToolDescriptors(tools),
+            stream: false,
+            // Temp chat for unmapped users: nothing is persisted server-side.
+            store: mapped,
+            instructions: botInstructions(config.mode, chatId, chatState.conversationKey),
+            ...(previousResponseId ? { previous_response_id: previousResponseId } : {}),
+          }),
+        });
+        if (!response.ok) {
+          const body = await response.text().catch(() => "");
+          throw new Error(`agent API ${response.status}: ${clipText(body, 300)}`);
+        }
+        const data: unknown = await response.json();
+        if (mapped && isRecord(data) && typeof data.id === "string") {
+          previousResponseId = data.id;
+          store.setLastResponse(chatState.conversationKey, data.id);
+        }
+        const { text, calls } = parseResponse(data);
+        if (text.trim()) lastText = text;
+        if (!calls.length) {
+          finished = true;
+          break;
+        }
+        const result = await runToolCalls(calls, turn, chatId, message.id);
+        replied = replied || result.replied;
+        finished = result.finished;
+        if (finished) break;
+        pending = result.outputs;
+      }
+      // A plain text answer with no explicit decision still answers the original text.
+      if (!replied && lastText.trim()) {
+        await send(chatId, { text: lastText, replyTo: message.id }).catch(() => null);
+      }
+    } catch (error) {
+      if (!turn.aborted) {
+        console.error(`[bot:${config.mode}] turn failed for chat ${chatId}: ${String(error)}`);
+      }
+    } finally {
+      active.delete(chatId);
+      // Messages that arrived during the turn but were never injected steer the
+      // next turn instead of being lost.
+      if (turn.steering.length) {
+        queue.set(chatId, [...turn.steering, ...(queue.get(chatId) ?? [])]);
+      }
+      const next = queue.get(chatId)?.shift();
+      if (next) void runTurn(next);
+    }
+  };
+
+  const onMessage = (message: BotMessage): void => {
+    if (message.fromBot || !message.text.trim()) return;
+
+    // Admin commands work wherever the bot is present, independent of mentions.
+    if (isCommand(message, config.commandPrefix)) {
+      const result = handleAdminCommand({ message, config, store });
+      if (result.handled) {
+        if (result.reply) void send(message.chatId, { text: result.reply, replyTo: message.id }).catch(() => null);
+        return;
+      }
+    }
+
+    // Only mentions (or DMs) address the bot.
+    if (!addressedToBot(message)) return;
+
+    // Allowlist: empty allows everyone; otherwise the sender must be listed.
+    if (!store.isAllowed(message.authorId, message.guildId)) return;
+
+    const turn = active.get(message.chatId);
+    if (turn) {
+      // Same-chat update while a task is ongoing: steer the running turn.
+      turn.steering.push(message);
+      return;
+    }
+    const list = queue.get(message.chatId) ?? [];
+    list.push(message);
+    queue.set(message.chatId, list);
+    if (list.length === 1) void runTurn(message);
+  };
+
+  return {
+    config,
+    adapter,
+    store,
+    tools,
+    start: async () => {
+      await adapter.start(onMessage);
+    },
+    stop: async () => {
+      for (const turn of active.values()) turn.aborted = true;
+      active.clear();
+      await adapter.stop();
+    },
+  };
+}

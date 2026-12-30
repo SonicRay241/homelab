@@ -216,6 +216,14 @@ export function loadConfig(): AssistantConfig {
     if (!USER_ID.test(user)) throw new Error(`Invalid ASSISTANT_USER ${JSON.stringify(user)}`);
     staticKeys.set(single, user);
   }
+  // The shared bot key is a client key on the main API; the bot sends it as its bearer token.
+  const botKey = process.env.BOT_AGENT_API_KEY?.trim();
+  if (botKey) {
+    if (botKey.length < 12) throw new Error("BOT_AGENT_API_KEY must be at least 12 characters");
+    const botUser = process.env.BOT_AGENT_USER?.trim() || "bot";
+    if (!USER_ID.test(botUser)) throw new Error(`Invalid BOT_AGENT_USER ${JSON.stringify(botUser)}`);
+    staticKeys.set(botKey, botUser);
+  }
 
   const modelId = (process.env.MODEL?.trim() || "beam:cloud");
   const aliases = (process.env.MODEL_ALIASES ?? "")
