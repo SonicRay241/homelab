@@ -4,6 +4,7 @@ import { handleAdminCommand, isCommand } from "./admin.ts";
 import { storeMessageImages } from "./images.ts";
 import { BotStateStore } from "./store.ts";
 import { botToolDescriptors, botTools, describeChat, executeBotTool } from "./tools.ts";
+import { REACTION_FAILED, REACTION_READ } from "./types.ts";
 import type { BotAdapter, BotConfig, BotMessage, BotSend } from "./types.ts";
 
 const MAX_REPLY_CHARS = 2_000;
@@ -204,6 +205,14 @@ export function createBotRuntime(config: BotConfig, adapter: BotAdapter): BotRun
     const turn: ActiveTurn = { turn: ++turnCounter, progressId: null, steering: [], aborted: false };
     active.set(chatId, turn);
 
+    // Status reaction: 👀 while the turn runs, swapped for ❌ on failure and
+    // cleared on success (the reply itself is the signal).
+    const react = (emoji: string, remove = false): Promise<boolean> =>
+      adapter.react ? adapter.react(chatId, message.id, emoji, remove).catch(() => false) : Promise.resolve(false);
+    const reacting = Boolean(adapter.react);
+    if (reacting) await react(REACTION_READ);
+    let failed = false;
+
     // The message being replied to (when the platform supports replies) is extra
     // context: look in the fetched history first, then ask the adapter directly.
     const replyTargetId = message.replyToMessageId;
@@ -320,18 +329,25 @@ export function createBotRuntime(config: BotConfig, adapter: BotAdapter): BotRun
         await send(chatId, { text: lastText, replyTo: message.id }).catch(() => null);
       }
     } catch (error) {
+      failed = true;
       if (!turn.aborted) {
         console.error(`[bot:${config.mode}] turn failed for chat ${chatId}: ${String(error)}`);
       }
     } finally {
+      if (reacting) {
+        await react(REACTION_READ, true);
+        if (failed && !turn.aborted) await react(REACTION_FAILED);
+      }
       active.delete(chatId);
       // Messages that arrived during the turn but were never injected steer the
       // next turn instead of being lost.
       if (turn.steering.length) {
+        // Keep steering that never reached the model ahead of newer queued messages.
         queue.set(chatId, [...turn.steering, ...(queue.get(chatId) ?? [])]);
       }
       const next = queue.get(chatId)?.shift();
       if (next) void runTurn(next);
+      else queue.delete(chatId);
     }
   };
 
@@ -362,7 +378,8 @@ export function createBotRuntime(config: BotConfig, adapter: BotAdapter): BotRun
     const list = queue.get(message.chatId) ?? [];
     list.push(message);
     queue.set(message.chatId, list);
-    if (list.length === 1) void runTurn(message);
+    // Shift the starting message out so the turn's cleanup does not run it twice.
+    if (list.length === 1) void runTurn(list.shift()!);
   };
 
   return {

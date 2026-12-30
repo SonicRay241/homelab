@@ -62,7 +62,13 @@ export interface BotAdapter {
   message?(chatId: string, messageId: string): Promise<BotMessage | null>;
   /** Optional message edit; returns false when unsupported. */
   edit?(chatId: string, messageId: string, text: string): Promise<boolean>;
+  /** Optional reaction on a message: add `emoji` (unicode) or remove it when `remove` is true. */
+  react?(chatId: string, messageId: string, emoji: string, remove?: boolean): Promise<boolean>;
 }
+
+/** Status reactions the bot shows on a message it has read. */
+export const REACTION_READ = "👀";
+export const REACTION_FAILED = "❌";
 
 /** What one upstream agent turn asked the bot to do. */
 export type BotDecision =

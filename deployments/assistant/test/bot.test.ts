@@ -57,6 +57,7 @@ interface FakeAdapter {
   adapter: BotAdapter;
   sent: { chatId: string; message: BotSend }[];
   edits: { chatId: string; id: string; text: string }[];
+  reactions: { chatId: string; id: string; emoji: string; remove: boolean }[];
   inject: (message: BotMessage) => void;
   waitForSends: (count: number) => Promise<void>;
 }
@@ -65,6 +66,7 @@ interface FakeAdapter {
 function fakeAdapter(history: BotMessage[] = [], lookup: BotMessage[] = []): FakeAdapter {
   const sent: { chatId: string; message: BotSend }[] = [];
   const edits: { chatId: string; id: string; text: string }[] = [];
+  const reactions: { chatId: string; id: string; emoji: string; remove: boolean }[] = [];
   let onMessage: ((message: BotMessage) => void) | null = null;
   const sendWaiters: { count: number; resolve: () => void }[] = [];
   const adapter: BotAdapter = {
@@ -91,6 +93,10 @@ function fakeAdapter(history: BotMessage[] = [], lookup: BotMessage[] = []): Fak
       edits.push({ chatId, id, text });
       return true;
     },
+    async react(chatId, id, emoji, remove = false) {
+      reactions.push({ chatId, id, emoji, remove });
+      return true;
+    },
   };
   const waitForSends = (count: number): Promise<void> => {
     if (sent.length >= count) return Promise.resolve();
@@ -98,7 +104,7 @@ function fakeAdapter(history: BotMessage[] = [], lookup: BotMessage[] = []): Fak
     sendWaiters.push({ count, resolve });
     return promise;
   };
-  return { adapter, sent, edits, inject: (msg) => onMessage?.(msg), waitForSends };
+  return { adapter, sent, edits, reactions, inject: (msg) => onMessage?.(msg), waitForSends };
 }
 
 interface ScriptedResponse {
@@ -422,6 +428,62 @@ describe("bot runtime", () => {
     fake.inject(message({ id: "m2", text: "queued" }));
     await stub.waitForRequests(2);
     expect(fake.sent).toHaveLength(0);
+    await runtime.stop();
+  });
+});
+
+describe("status reactions", () => {
+  /** Polls until `predicate` holds; the turn cleanup runs just after the reply. */
+  async function waitFor(predicate: () => boolean, timeoutMs = 1_000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (!predicate()) {
+      if (Date.now() > deadline) throw new Error("waitFor timeout");
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+  }
+
+  it("reacts 👀 while working and clears it on success", async () => {
+    const cfg = await tempConfig();
+    stubAgent([{ id: "resp_1", output: decide("reply", { text: "ok" }) }]);
+    const fake = fakeAdapter();
+    const runtime = createBotRuntime(cfg, fake.adapter);
+    await runtime.start();
+    fake.inject(message({ id: "m1" }));
+    await fake.waitForSends(1);
+    await waitFor(() => fake.reactions.some((entry) => entry.remove));
+
+    expect(fake.reactions.map((entry) => `${entry.emoji}:${entry.remove}`)).toEqual(["👀:false", "👀:true"]);
+    expect(fake.reactions.every((entry) => entry.id === "m1")).toBe(true);
+    await runtime.stop();
+  });
+
+  it("swaps to ❌ when the turn fails", async () => {
+    const cfg = await tempConfig();
+    globalThis.fetch = (async () => new Response("boom", { status: 500 })) as unknown as typeof fetch;
+    const fake = fakeAdapter();
+    const runtime = createBotRuntime(cfg, fake.adapter);
+    await runtime.start();
+    fake.inject(message({ id: "m1" }));
+    await waitFor(() => fake.reactions.some((entry) => entry.emoji === "❌"));
+    expect(fake.reactions.map((entry) => `${entry.emoji}:${entry.remove}`)).toEqual([
+      "👀:false",
+      "👀:true",
+      "❌:false",
+    ]);
+    await runtime.stop();
+  });
+
+  it("skips reactions when the adapter does not support them", async () => {
+    const cfg = await tempConfig();
+    stubAgent([{ id: "resp_1", output: decide("reply", { text: "ok" }) }]);
+    const fake = fakeAdapter();
+    const adapter = { ...fake.adapter, react: undefined };
+    const runtime = createBotRuntime(cfg, adapter as BotAdapter);
+    await runtime.start();
+    fake.inject(message({ id: "m1" }));
+    await waitFor(() => fake.sent.length === 1);
+    expect(fake.sent).toHaveLength(1);
+    expect(fake.reactions).toHaveLength(0);
     await runtime.stop();
   });
 });

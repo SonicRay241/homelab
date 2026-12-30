@@ -160,7 +160,16 @@ export class BotStateStore {
   }
 
   setConversationKey(chatId: string, conversationKey: string): void {
+    const previousKey = this.chat(chatId).conversationKey;
     this.state.chats[chatId] = { conversationKey };
+    // Joining a key adopts the chain this chat already had, so a shared key
+    // carries context across chats instead of starting from nothing.
+    if (previousKey !== conversationKey) {
+      const chain = this.lastResponse(previousKey);
+      if (chain && !this.state.conversations[conversationKey]) {
+        this.state.conversations[conversationKey] = chain;
+      }
+    }
     this.save();
   }
 

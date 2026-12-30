@@ -236,6 +236,20 @@ export function createDiscordAdapter(token: string): BotAdapter {
         return null;
       }
     },
+    async react(chatId: string, messageId: string, emoji: string, remove = false): Promise<boolean> {
+      try {
+        const url =
+          `${API}/channels/${encodeURIComponent(chatId)}/messages/${encodeURIComponent(messageId)}` +
+          `/reactions/${encodeURIComponent(emoji)}/@me`;
+        const response = await fetch(url, {
+          method: remove ? "DELETE" : "PUT",
+          headers: { authorization: `Bot ${token}` },
+        });
+        return response.ok;
+      } catch {
+        return false;
+      }
+    },
     async edit(chatId: string, messageId: string, text: string): Promise<boolean> {
       try {
         await api(`/channels/${encodeURIComponent(chatId)}/messages/${encodeURIComponent(messageId)}`, {

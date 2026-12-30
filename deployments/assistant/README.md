@@ -662,6 +662,10 @@ Admin commands (owner only unless noted): `!help`, `!whoami`, `!link <pi-user>` 
 global; with a guild id it allowlists the user only in that guild. An empty allowlist allows
 everyone; otherwise the sender must be listed globally or for the message's guild.
 
+Status reactions (where the adapter supports them): the bot reacts 👀 to the triggering message while
+it works, clears it when the reply is posted, and swaps it for ❌ if the turn fails. An adapter
+implements this with the optional `react(chatId, messageId, emoji, remove)` method.
+
 Replying to a message when pinging the bot adds that message as extra context: adapters set
 `replyToMessageId` (Discord reads `message_reference`/`referenced_message`), and the runtime
 resolves the target from fetched history first, then via the adapter's optional `message(chatId, id)`
