@@ -62,6 +62,7 @@ services:
       - BOT_COMMAND_PREFIX=${BOT_COMMAND_PREFIX:-!}
       - BOT_CONTEXT_HOURS=${BOT_CONTEXT_HOURS:-24}
       - BOT_STATE_FILE=${BOT_STATE_FILE:-/data/bot/discord.json}
+      - BOT_WORKSPACE=${BOT_WORKSPACE:-}
     volumes:
       - pi_assistant_data:/data
     networks:

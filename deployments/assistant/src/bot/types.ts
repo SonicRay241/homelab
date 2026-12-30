@@ -16,11 +16,15 @@ export interface BotMessage {
   isDm?: boolean;
   /** Platform signal that this message addressed the bot (mention, slash command, ...). */
   mentionsBot?: boolean;
+  /** Files attached to an incoming message (images get stored in the agent workspace). */
+  attachments?: BotAttachment[];
 }
 
-/** One outgoing file attached to a message. */
+/** One file attached to a message. */
 export interface BotAttachment {
   filename: string;
+  /** MIME type for incoming attachments (e.g. a Discord upload's content_type). */
+  mimeType?: string;
   /** UTF-8 text content. */
   text?: string;
   /** Base64-encoded binary content. */
@@ -76,6 +80,8 @@ export interface BotConfig {
   commandPrefix: string;
   /** Hours of per-channel conversation used as the main context window. */
   contextHours: number;
+  /** Agent workspace for the bot's pi user; images are stored here for look-around. */
+  workspaceRoot: string;
   /** JSON file holding links, allowlists and per-chat conversation state. */
   stateFile: string;
 }

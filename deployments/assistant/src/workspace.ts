@@ -1,5 +1,5 @@
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
-import { dirname, join, resolve, sep } from "node:path";
+import { dirname, extname, join, resolve, sep } from "node:path";
 import type { AgentTool } from "@mariozechner/pi-agent-core";
 import { Type, type Static } from "@mariozechner/pi-ai";
 import type { AssistantConfig } from "./config.ts";
@@ -54,18 +54,39 @@ type WriteArgs = Static<typeof WriteParams>;
 type EditArgs = Static<typeof EditParams>;
 type BashArgs = Static<typeof BashParams>;
 
+const IMAGE_EXTENSIONS: Record<string, string> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+};
+
 function readTool(root: string): AgentTool<typeof ReadParams> {
   return {
     name: "read",
     label: "Read File",
     description:
-      "Read a UTF-8 file from the user's workspace. offset/limit are 1-based line numbers. " +
+      "Read a UTF-8 file from the user's workspace. Image files (.png, .jpg, .webp, .gif) come back as an " +
+      "image the model can see. offset/limit are 1-based line numbers. " +
       "Paths outside the workspace are rejected.",
     parameters: ReadParams,
     execute: async (_id, params) => {
       const file = resolveInWorkspace(root, params.path);
       const info = await stat(file);
       if (info.size > MAX_READ_BYTES) throw new Error(`File is too large (${info.size} bytes; max ${MAX_READ_BYTES})`);
+      const extension = extname(file).toLowerCase();
+      const mimeType = IMAGE_EXTENSIONS[extension];
+      if (mimeType) {
+        const bytes = await readFile(file);
+        return {
+          content: [
+            { type: "text" as const, text: `Image ${params.path} (${info.size} bytes)` },
+            { type: "image" as const, mimeType, data: bytes.toString("base64") },
+          ],
+          details: {},
+        };
+      }
       const content = await readFile(file, "utf8");
       const lines = content.split("\n");
       const offset = Math.max(1, Math.floor(params.offset ?? 1));

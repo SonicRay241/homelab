@@ -44,6 +44,20 @@ describe("workspace tools", () => {
     ).rejects.toThrow("occurs 3 times");
   });
 
+  it("returns image files as image content", async () => {
+    const workspace = await root();
+    const tools = createWorkspaceTools(workspace);
+    const png =
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    await Bun.write(join(workspace, "shot.png"), Buffer.from(png, "base64"));
+    const result = await tool(tools, "read").execute("1", { path: "shot.png" });
+    const image = result.content.find((part) => part.type === "image") as { mimeType: string; data: string } | undefined;
+    expect(image?.mimeType).toBe("image/png");
+    expect(image?.data).toBe(png);
+    // Binary image bytes are never decoded as UTF-8 text.
+    expect(text(result)).toContain("Image shot.png");
+  });
+
   it("rejects paths outside the workspace", async () => {
     const workspace = await root();
     const tools = createWorkspaceTools(workspace);

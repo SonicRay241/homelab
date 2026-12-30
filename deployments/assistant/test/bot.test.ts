@@ -1,11 +1,12 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { handleAdminCommand } from "../src/bot/admin.ts";
 import { loadBotConfig } from "../src/bot/config.ts";
 import { createBotRuntime, recentContextNote, splitContext } from "../src/bot/core.ts";
 import { BotStateStore } from "../src/bot/store.ts";
+import { keyHash } from "../src/auth/users.ts";
 import type { BotAdapter, BotConfig, BotMessage, BotSend } from "../src/bot/types.ts";
 
 const dirs: string[] = [];
@@ -14,6 +15,12 @@ async function tempStateFile(): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), "assistant-bot-"));
   dirs.push(dir);
   return join(dir, "state.json");
+}
+
+async function tempWorkspace(): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), "assistant-bot-ws-"));
+  dirs.push(dir);
+  return dir;
 }
 
 async function tempConfig(overrides: Partial<BotConfig> = {}): Promise<BotConfig> {
@@ -27,6 +34,7 @@ async function tempConfig(overrides: Partial<BotConfig> = {}): Promise<BotConfig
     ownerId: "owner1",
     commandPrefix: "!",
     contextHours: 24,
+    workspaceRoot: await tempWorkspace(),
     stateFile: await tempStateFile(),
     ...overrides,
   };
@@ -415,6 +423,105 @@ describe("bot runtime", () => {
   });
 });
 
+describe("vision", () => {
+  // 1x1 red PNG, small enough to inline in a test.
+  const PNG_BASE64 =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+  it("stores an attached image in the workspace and inlines it in the prompt", async () => {
+    const cfg = await tempConfig();
+    const stub = stubAgent([{ id: "resp_1", output: decide("reply", { text: "nice cat" }) }]);
+    const fake = fakeAdapter();
+    const runtime = createBotRuntime(cfg, fake.adapter);
+    await runtime.start();
+    fake.inject(
+      message({
+        id: "m1",
+        text: "what is this?",
+        attachments: [{ filename: "cat.png", mimeType: "image/png", base64: PNG_BASE64 }],
+      }),
+    );
+    await fake.waitForSends(1);
+
+    const input = stub.requests[0]?.input as { content: unknown }[];
+    const parts = input[0]?.content as { type: string; text?: string; image_url?: string }[];
+    const textPart = parts.find((part) => part.type === "input_text");
+    const imagePart = parts.find((part) => part.type === "input_image");
+    expect(textPart?.text).toContain("what is this?");
+    expect(textPart?.text).toContain("bot-images/c1/m1-0.jpg");
+    expect(imagePart?.image_url).toStartWith("data:image/jpeg;base64,");
+
+    // The compressed image is on disk in the agent's workspace.
+    const stored = join(cfg.workspaceRoot, "bot-images", "c1", "m1-0.jpg");
+    const info = await stat(stored);
+    expect(info.size).toBeGreaterThan(0);
+    await runtime.stop();
+  });
+
+  it("mentions recent messages that carry images without inlining them", async () => {
+    const cfg = await tempConfig();
+    const stub = stubAgent([{ id: "resp_1", output: decide("reply", { text: "ok" }) }]);
+    const fake = fakeAdapter([
+      message({
+        id: "m0",
+        text: "earlier",
+        timestamp: Date.now() - 60_000,
+        attachments: [{ filename: "a.png", mimeType: "image/png", base64: PNG_BASE64 }],
+      }),
+    ]);
+    const runtime = createBotRuntime(cfg, fake.adapter);
+    await runtime.start();
+    fake.inject(message({ id: "m1", text: "see that?" }));
+    await fake.waitForSends(1);
+
+    const input = stub.requests[0]?.input as { content: unknown }[];
+    expect(typeof input[0]?.content).toBe("string");
+    expect(String(input[0]?.content)).toContain("recent message(s) in this channel carry images");
+    await runtime.stop();
+  });
+
+  it("reports workspace paths for images in bot_history", async () => {
+    const cfg = await tempConfig();
+    const requests: Record<string, unknown>[] = [];
+    let round = 0;
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit): Promise<Response> => {
+      requests.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+      round++;
+      const output =
+        round === 1
+          ? [
+              {
+                id: "fc1",
+                type: "function_call",
+                call_id: "call_history",
+                name: "bot_history",
+                arguments: JSON.stringify({ chat_id: "c1", limit: 5 }),
+              },
+            ]
+          : decide("reply", { text: "seen" });
+      return new Response(JSON.stringify({ id: `resp_${round}`, output }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const fake = fakeAdapter([
+      message({
+        id: "m0",
+        text: "old image",
+        attachments: [{ filename: "a.png", mimeType: "image/png", base64: PNG_BASE64 }],
+      }),
+    ]);
+    const runtime = createBotRuntime(cfg, fake.adapter);
+    await runtime.start();
+    fake.inject(message({ id: "m1", text: "show me" }));
+    await fake.waitForSends(1);
+
+    const toolOutput = (requests[1]?.input as { type?: string; output?: string }[]).find(
+      (item) => item.type === "function_call_output",
+    );
+    expect(toolOutput?.output).toContain("bot-images/c1/m0-0.jpg");
+    await runtime.stop();
+  });
+});
+
 describe("hybrid context", () => {
   const now = Date.parse("2026-12-30T12:00:00Z");
 
@@ -649,6 +756,7 @@ describe("loadBotConfig", () => {
       ownerId: "owner1",
       commandPrefix: "!",
       contextHours: 24,
+      workspaceRoot: join(import.meta.dir, "..", "agent", "assistant", "user-" + keyHash("key")),
       stateFile: join(import.meta.dir, "..", "bot", "discord.json"),
     });
   });

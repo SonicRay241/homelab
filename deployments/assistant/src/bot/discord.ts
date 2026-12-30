@@ -36,6 +36,16 @@ function toMessage(payload: unknown, chatId: string, botId: string | null): BotM
       (typeof payload.content === "string" && payload.content.includes(`<@${botId}>`)));
   // Strip the bot's own mention so the agent sees the request text, not markup.
   const text = botId ? content.replaceAll(`<@${botId}>`, "").replaceAll(`<@!${botId}>`, "").trim() : content.trim();
+  const attachments = (Array.isArray(payload.attachments) ? payload.attachments : []).flatMap((entry) => {
+    if (!isRecord(entry) || typeof entry.url !== "string") return [];
+    return [
+      {
+        filename: typeof entry.filename === "string" ? entry.filename : "attachment",
+        mimeType: typeof entry.content_type === "string" ? entry.content_type : undefined,
+        url: entry.url,
+      },
+    ];
+  });
   return {
     id,
     chatId,
@@ -47,6 +57,7 @@ function toMessage(payload: unknown, chatId: string, botId: string | null): BotM
     guildId: typeof payload.guild_id === "string" ? payload.guild_id : undefined,
     isDm: typeof payload.guild_id !== "string",
     mentionsBot,
+    ...(attachments.length ? { attachments } : {}),
   };
 }
 

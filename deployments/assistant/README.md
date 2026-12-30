@@ -631,6 +631,7 @@ OWNER_ID=<platform user id>      # runs admin commands; empty disables them
 BOT_COMMAND_PREFIX=!             # prefix for admin commands
 BOT_CONTEXT_HOURS=24             # per-channel context window in hours
 BOT_STATE_FILE=                  # links/allowlist/conversations (default $BASEDIR/bot/<mode>.json)
+BOT_WORKSPACE=                   # image/workspace root (default the bot key's pi-user workspace)
 ```
 
 In a guild the bot only answers messages that **mention it**; direct messages are always answered.
@@ -660,6 +661,14 @@ Admin commands (owner only unless noted): `!help`, `!whoami`, `!link <pi-user>` 
 `!deny <platform-id> [guild-id]`, `!allowlist`, `!conv <key>|reset`. `!allow` without a guild id is
 global; with a guild id it allowlists the user only in that guild. An empty allowlist allows
 everyone; otherwise the sender must be listed globally or for the message's guild.
+
+Images: an image attached to the triggering message is compressed to a max 1024px JPEG, saved in the
+agent's workspace under `bot-images/<chat-id>/`, and inlined into the prompt (up to 4 per message).
+The agent can read the saved files later with its `read` tool (image files return image content).
+Images on earlier messages are not inlined; the prompt notes they exist and `bot_history` reports
+their workspace paths on demand. Set `BOT_WORKSPACE` to override where images are stored; by
+default it is the workspace of the bot key's pi user under `agent/<BOT_AGENT>/user-<keyhash>`. The
+agent's model must accept image input (`vision: true` in its `config.yaml`).
 
 A new platform adapter implements `BotAdapter` in `src/bot/types.ts`; the shared runtime in
 `src/bot/core.ts` is platform-agnostic. Discord requires the Message Content privileged intent to

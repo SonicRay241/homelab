@@ -1,6 +1,7 @@
 import type { AgentTool } from "@mariozechner/pi-agent-core";
 import { isRecord } from "../guards.ts";
 import { handleAdminCommand, isCommand } from "./admin.ts";
+import { storeMessageImages } from "./images.ts";
 import { BotStateStore } from "./store.ts";
 import { botToolDescriptors, botTools, describeChat, executeBotTool } from "./tools.ts";
 import type { BotAdapter, BotConfig, BotMessage, BotSend } from "./types.ts";
@@ -113,7 +114,7 @@ export function createBotRuntime(config: BotConfig, adapter: BotAdapter): BotRun
     return adapter.send(chatId, { ...message, text });
   };
 
-  const tools = botTools({ adapter, send, maxHistory: config.historyLimit });
+  const tools = botTools({ adapter, send, maxHistory: config.historyLimit, workspaceRoot: config.workspaceRoot });
 
   const postProgress = async (turn: ActiveTurn, chatId: string, note: string): Promise<void> => {
     const text = clipText(note, MAX_PROGRESS_CHARS);
@@ -203,18 +204,39 @@ export function createBotRuntime(config: BotConfig, adapter: BotAdapter): BotRun
     const turn: ActiveTurn = { turn: ++turnCounter, progressId: null, steering: [], aborted: false };
     active.set(chatId, turn);
 
+    // Images are compressed into the agent workspace and inlined in the prompt;
+    // recent-message images are stored on demand, only the triggering message is inlined.
+    const inlineImages = await storeMessageImages({ message, workspaceRoot: config.workspaceRoot });
+    const recentImageCount = context.recent.filter((entry) => (entry.attachments ?? []).length > 0).length;
+    const workspaceNote = inlineImages.length
+      ? `\n\nAttached images (also saved in your workspace for look-around):\n${inlineImages
+          .map((image) => `- ${image.path}`)
+          .join("\n")}`
+      : "";
+
     // Mapped users keep a per-conversation response chain; unmapped use a temp chat.
     // Temp chat for unmapped users: no persisted conversation chain at all.
     let previousResponseId = mapped ? (store.lastResponse(chatState.conversationKey) ?? undefined) : undefined;
     const recentNote = recentContextNote(context.recent);
+    const promptText =
+      `[bot ${config.mode} chat ${chatId} conversation ${chatState.conversationKey}] ` +
+      `${message.authorName} (${message.authorId}) wrote:\n${message.text}\n\n` +
+      `Channel conversation from the last ${hoursLabel(config.contextHours)} (oldest first):\n${describeChat(context.window)}` +
+      (recentNote ? `\n\n${recentNote}` : "") +
+      (recentImageCount ? `\n\n[images] ${recentImageCount} recent message(s) in this channel carry images; fetch them with bot_history to see their file paths.` : "") +
+      workspaceNote;
     const firstInput = [
       {
         role: "user",
-        content:
-          `[bot ${config.mode} chat ${chatId} conversation ${chatState.conversationKey}] ` +
-          `${message.authorName} (${message.authorId}) wrote:\n${message.text}\n\n` +
-          `Channel conversation from the last ${hoursLabel(config.contextHours)} (oldest first):\n${describeChat(context.window)}` +
-          (recentNote ? `\n\n${recentNote}` : ""),
+        content: inlineImages.length
+          ? [
+              { type: "input_text", text: promptText },
+              ...inlineImages.map((image) => ({
+                type: "input_image",
+                image_url: `data:${image.mimeType};base64,${image.data}`,
+              })),
+            ]
+          : promptText,
       },
     ];
 
