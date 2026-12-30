@@ -46,6 +46,12 @@ function toMessage(payload: unknown, chatId: string, botId: string | null): BotM
       },
     ];
   });
+  const replyToMessageId =
+    isRecord(payload.message_reference) && typeof payload.message_reference.message_id === "string"
+      ? payload.message_reference.message_id
+      : isRecord(payload.referenced_message) && typeof payload.referenced_message.id === "string"
+        ? payload.referenced_message.id
+        : undefined;
   return {
     id,
     chatId,
@@ -57,6 +63,7 @@ function toMessage(payload: unknown, chatId: string, botId: string | null): BotM
     guildId: typeof payload.guild_id === "string" ? payload.guild_id : undefined,
     isDm: typeof payload.guild_id !== "string",
     mentionsBot,
+    ...(replyToMessageId ? { replyToMessageId } : {}),
     ...(attachments.length ? { attachments } : {}),
   };
 }
@@ -218,6 +225,16 @@ export function createDiscordAdapter(token: string): BotAdapter {
         .map((row) => toMessage(row, chatId, botId))
         .filter((message): message is BotMessage => message !== null)
         .reverse();
+    },
+    async message(chatId: string, messageId: string): Promise<BotMessage | null> {
+      try {
+        const row = await api(
+          `/channels/${encodeURIComponent(chatId)}/messages/${encodeURIComponent(messageId)}`,
+        );
+        return row ? toMessage(row, chatId, botId) : null;
+      } catch {
+        return null;
+      }
     },
     async edit(chatId: string, messageId: string, text: string): Promise<boolean> {
       try {

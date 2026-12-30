@@ -16,6 +16,8 @@ export interface BotMessage {
   isDm?: boolean;
   /** Platform signal that this message addressed the bot (mention, slash command, ...). */
   mentionsBot?: boolean;
+  /** Id of the message this one replies to / quotes, when the platform supports replies. */
+  replyToMessageId?: string;
   /** Files attached to an incoming message (images get stored in the agent workspace). */
   attachments?: BotAttachment[];
 }
@@ -56,6 +58,8 @@ export interface BotAdapter {
   send(chatId: string, message: BotSend): Promise<string | null>;
   /** Previous messages in a chat, oldest first. `limit` capped by platform. */
   history(chatId: string, limit: number): Promise<BotMessage[]>;
+  /** Optional single-message lookup, used to resolve a replied-to message that is not in history. */
+  message?(chatId: string, messageId: string): Promise<BotMessage | null>;
   /** Optional message edit; returns false when unsupported. */
   edit?(chatId: string, messageId: string, text: string): Promise<boolean>;
 }

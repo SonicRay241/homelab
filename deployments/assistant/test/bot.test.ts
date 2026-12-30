@@ -62,7 +62,7 @@ interface FakeAdapter {
 }
 
 /** Fake adapter recording sends/edits and exposing a way to inject inbound messages. */
-function fakeAdapter(history: BotMessage[] = []): FakeAdapter {
+function fakeAdapter(history: BotMessage[] = [], lookup: BotMessage[] = []): FakeAdapter {
   const sent: { chatId: string; message: BotSend }[] = [];
   const edits: { chatId: string; id: string; text: string }[] = [];
   let onMessage: ((message: BotMessage) => void) | null = null;
@@ -83,6 +83,9 @@ function fakeAdapter(history: BotMessage[] = []): FakeAdapter {
     },
     async history() {
       return history;
+    },
+    async message(_chatId, messageId) {
+      return lookup.find((entry) => entry.id === messageId) ?? null;
     },
     async edit(chatId, id, text) {
       edits.push({ chatId, id, text });
@@ -419,6 +422,52 @@ describe("bot runtime", () => {
     fake.inject(message({ id: "m2", text: "queued" }));
     await stub.waitForRequests(2);
     expect(fake.sent).toHaveLength(0);
+    await runtime.stop();
+  });
+});
+
+describe("reply context", () => {
+  it("injects a replied-to message found in history", async () => {
+    const cfg = await tempConfig();
+    const stub = stubAgent([{ id: "resp_1", output: decide("reply", { text: "yes, true" }) }]);
+    const fake = fakeAdapter([message({ id: "m0", text: "the sky is green", authorName: "bob" })]);
+    const runtime = createBotRuntime(cfg, fake.adapter);
+    await runtime.start();
+    fake.inject(message({ id: "m1", text: "can you check if this is true?", replyToMessageId: "m0" }));
+    await fake.waitForSends(1);
+
+    const prompt = String((stub.requests[0]?.input as { content: unknown }[])[0]?.content);
+    expect(prompt).toContain("[replied-to message m0] bob");
+    expect(prompt).toContain("the sky is green");
+    await runtime.stop();
+  });
+
+  it("falls back to the adapter lookup when the reply target is not in history", async () => {
+    const cfg = await tempConfig();
+    const stub = stubAgent([{ id: "resp_1", output: decide("reply", { text: "ok" }) }]);
+    const fake = fakeAdapter([], [message({ id: "old", text: "very old message", authorName: "carol" })]);
+    const runtime = createBotRuntime(cfg, fake.adapter);
+    await runtime.start();
+    fake.inject(message({ id: "m1", text: "is this right?", replyToMessageId: "old" }));
+    await fake.waitForSends(1);
+
+    const prompt = String((stub.requests[0]?.input as { content: unknown }[])[0]?.content);
+    expect(prompt).toContain("[replied-to message old] carol");
+    expect(prompt).toContain("very old message");
+    await runtime.stop();
+  });
+
+  it("notes unresolvable reply targets without failing the turn", async () => {
+    const cfg = await tempConfig();
+    const stub = stubAgent([{ id: "resp_1", output: decide("reply", { text: "ok" }) }]);
+    const fake = fakeAdapter();
+    const runtime = createBotRuntime(cfg, fake.adapter);
+    await runtime.start();
+    fake.inject(message({ id: "m1", text: "?", replyToMessageId: "missing" }));
+    await fake.waitForSends(1);
+
+    const prompt = String((stub.requests[0]?.input as { content: unknown }[])[0]?.content);
+    expect(prompt).toContain("[replied-to message missing] could not be fetched");
     await runtime.stop();
   });
 });

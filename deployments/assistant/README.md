@@ -662,6 +662,13 @@ Admin commands (owner only unless noted): `!help`, `!whoami`, `!link <pi-user>` 
 global; with a guild id it allowlists the user only in that guild. An empty allowlist allows
 everyone; otherwise the sender must be listed globally or for the message's guild.
 
+Replying to a message when pinging the bot adds that message as extra context: adapters set
+`replyToMessageId` (Discord reads `message_reference`/`referenced_message`), and the runtime
+resolves the target from fetched history first, then via the adapter's optional `message(chatId, id)`
+lookup (one REST call on Discord). The prompt gets a `[replied-to message …]` block with the author
+and text; an unresolvable target is noted without failing the turn. Any platform adapter can
+implement this by setting `replyToMessageId` and optionally `message()`.
+
 Images: an image attached to the triggering message is compressed to a max 1024px JPEG, saved in the
 agent's workspace under `bot-images/<chat-id>/`, and inlined into the prompt (up to 4 per message).
 The agent can read the saved files later with its `read` tool (image files return image content).

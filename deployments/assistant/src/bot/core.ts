@@ -204,6 +204,23 @@ export function createBotRuntime(config: BotConfig, adapter: BotAdapter): BotRun
     const turn: ActiveTurn = { turn: ++turnCounter, progressId: null, steering: [], aborted: false };
     active.set(chatId, turn);
 
+    // The message being replied to (when the platform supports replies) is extra
+    // context: look in the fetched history first, then ask the adapter directly.
+    const replyTargetId = message.replyToMessageId;
+    const replyTarget = replyTargetId
+      ? (previous.find((entry) => entry.id === replyTargetId) ??
+        (await adapter.message?.(chatId, replyTargetId).catch(() => null)) ??
+        null)
+      : null;
+    const replyNote = replyTargetId
+      ? replyTarget
+        ? `\n\n[replied-to message ${replyTarget.id}] ${replyTarget.authorName} (${replyTarget.authorId}) wrote:\n${replyTarget.text || "(no text)"}` +
+          ((replyTarget.attachments ?? []).length
+            ? `\n(attachments: ${(replyTarget.attachments ?? []).map((a) => a.filename).join(", ")})`
+            : "")
+        : `\n\n[replied-to message ${replyTargetId}] could not be fetched.`
+      : "";
+
     // Images are compressed into the agent workspace and inlined in the prompt;
     // recent-message images are stored on demand, only the triggering message is inlined.
     const inlineImages = await storeMessageImages({ message, workspaceRoot: config.workspaceRoot });
@@ -224,6 +241,7 @@ export function createBotRuntime(config: BotConfig, adapter: BotAdapter): BotRun
       `Channel conversation from the last ${hoursLabel(config.contextHours)} (oldest first):\n${describeChat(context.window)}` +
       (recentNote ? `\n\n${recentNote}` : "") +
       (recentImageCount ? `\n\n[images] ${recentImageCount} recent message(s) in this channel carry images; fetch them with bot_history to see their file paths.` : "") +
+      replyNote +
       workspaceNote;
     const firstInput = [
       {
