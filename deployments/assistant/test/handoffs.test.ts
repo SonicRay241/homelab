@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { HandoffStore, renderHandoffMarkdown } from "../src/handoffs.ts";
+import { ANY_AGENT, HandoffStore, renderHandoffMarkdown } from "../src/handoffs.ts";
 import { handoffInboxTool, handoffReadTool, handoffSendTool } from "../src/tools.ts";
 
 const dirs: string[] = [];
@@ -94,7 +94,7 @@ describe("HandoffStore", () => {
     expect(second.get(coding.id, aliceCoding)?.context).toBe("Use SQLite");
   });
 
-  it("delivers user-to-user handoffs to the target user on the same agent", async () => {
+  it("delivers user-to-user handoffs to the target user's global inbox", async () => {
     const store = open(await db());
     const record = store.create({
       kind: "user",
@@ -103,7 +103,7 @@ describe("HandoffStore", () => {
       targetUserId: "bob",
       targetUserHash: null,
       sourceAgent: "default",
-      targetAgent: "default",
+      targetAgent: ANY_AGENT,
       title: "Research notes",
       summary: "Read this before starting",
     });
@@ -111,16 +111,45 @@ describe("HandoffStore", () => {
     expect(store.list(bob).map((entry) => entry.id)).toEqual([record.id]);
     expect(store.list(bob).at(0)?.source_user).toBe("alice");
     expect(store.list(alice)).toHaveLength(0);
-    expect(store.list({ ...bob, agent: "coding" })).toHaveLength(0);
+    // Any of the recipient's agents and keys reaches the same inbox.
+    expect(store.list({ ...bob, agent: "coding" }).map((entry) => entry.id)).toEqual([record.id]);
+    expect(store.get(record.id, { ...bob, agent: "coding" })?.summary).toBe("Read this before starting");
     expect(store.get(record.id, bob)?.summary).toBe("Read this before starting");
     expect(store.get(record.id, alice)).toBeNull();
 
-    // Any of the recipient's keys reaches the same inbox: scope is the user id.
     const bobOtherKey = { userId: "bob", userHash: "hash-b2", agent: "default" };
     expect(store.countPending(bobOtherKey)).toBe(1);
     expect(store.get(record.id, bobOtherKey)?.id).toBe(record.id);
     expect(store.consume(record.id, bobOtherKey)).toBe(true);
     expect(store.countPending(bob)).toBe(0);
+  });
+
+  it("moves legacy user rows pinned to one agent into the global inbox", async () => {
+    const file = await db();
+    const store = open(file);
+    const pin = (targetAgent: string) =>
+      store.create({
+        kind: "user",
+        sourceUserId: "alice",
+        sourceUserHash: "hash-a",
+        targetUserId: "bob",
+        targetUserHash: null,
+        sourceAgent: "default",
+        targetAgent,
+        title: "Pinned",
+        summary: "Was agent-scoped",
+      });
+    const record = pin("default");
+    // Simulate a row written before the global inbox existed.
+    (store as unknown as { db: Database }).db.run("UPDATE handoff SET target_agent = 'default' WHERE id = ?", [
+      record.id,
+    ]);
+    store.close();
+    stores.pop();
+
+    const reopened = open(file);
+    expect(reopened.get(record.id, { ...bob, agent: "coding" })?.targetAgent).toBe(ANY_AGENT);
+    expect(reopened.list({ ...bob, agent: "coding" }).map((entry) => entry.id)).toEqual([record.id]);
   });
 
   it("migrates the pre-user-id schema", async () => {
@@ -165,7 +194,7 @@ describe("HandoffStore", () => {
       targetUserId: "bob",
       targetUserHash: null,
       sourceAgent: "default",
-      targetAgent: "default",
+      targetAgent: ANY_AGENT,
       title: "Idea",
       summary: "Build the thing",
       context: "Use SQLite",
@@ -229,7 +258,9 @@ describe("handoff tools", () => {
     expect(sent.success).toBe(true);
     const handoff = sent.handoff as Record<string, unknown>;
     expect(handoff.kind).toBe("user");
-    expect(handoff.target_agent).toBe("default");
+    expect(handoff.target_agent).toBe("");
+    // The recipient's other agent sees the same handoff.
+    expect((output(await handoffInboxTool(store, { ...bob, agent: "coding" }).execute("2b", {})) as Record<string, unknown>).handoffs).toHaveLength(1);
     expect(store.list(alice)).toHaveLength(0);
 
     const inbox = handoffInboxTool(store, bob);

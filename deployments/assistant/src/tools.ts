@@ -1,7 +1,7 @@
 import type { AgentTool } from "@mariozechner/pi-agent-core";
 import { StringEnum, Type, type Static, type TSchema } from "@mariozechner/pi-ai";
 import { MemoryError, type MemoryStore, type MemoryTarget } from "./memory.ts";
-import type { HandoffScope, HandoffStore } from "./handoffs.ts";
+import { ANY_AGENT, type HandoffStore, type HandoffScope } from "./handoffs.ts";
 import { SKILL_NAME, type SkillStore } from "./skills.ts";
 import type { SessionStore } from "./sessions.ts";
 
@@ -236,7 +236,7 @@ const HandoffSendParams = Type.Object({
     Type.String({ description: "Agent id that should receive this handoff (same user)" }),
   ),
   target_user: Type.Optional(
-    Type.String({ description: "User id that should receive this handoff (same agent)" }),
+    Type.String({ description: "User id that should receive this handoff (readable from any of their agents)" }),
   ),
   title: Type.String({ description: "Short title for the handoff" }),
   summary: Type.String({ description: "What the recipient needs to know, decide, or do" }),
@@ -276,7 +276,7 @@ export function handoffSendTool(options: {
     name: "handoff_send",
     label: "Handoff Send",
     description:
-      `Hand context to another agent (same user) or another user (same agent). ` +
+      `Hand context to another agent (same user) or another user (readable from any of their agents). ` +
       `Agent targets: ${options.validAgents.join(", ") || "none"}. ` +
       "Use server_handoff_inbox/server_handoff_read to receive. Handoffs are scoped to this user's id.",
     parameters: HandoffSendParams,
@@ -324,7 +324,7 @@ export function handoffSendTool(options: {
         targetUserId: targetAgent ? scope.userId : targetUser,
         targetUserHash: targetAgent ? scope.userHash : null,
         sourceAgent: scope.agent,
-        targetAgent: targetAgent || scope.agent,
+        targetAgent: targetAgent || ANY_AGENT,
         title,
         summary,
         context: params.context,
@@ -394,5 +394,5 @@ export function handoffInstructions(agentId: string, targets: string[], pending:
   const targetText = targets.length ? targets.join(", ") : "none";
   return `# Handoffs
 You are agent \`${agentId}\`. Pending handoffs: ${pending}. Other agents: ${targetText}.
-Use \`server_handoff_send\` to pass research or context to another agent (same user) by setting \`target_agent\`, or to another user of this agent by setting \`target_user\`. The recipient reads it with \`server_handoff_inbox\` and \`server_handoff_read\`. Handoffs belong to the recipient's user id and agent.`;
+Use \`server_handoff_send\` to pass research or context to another agent (same user) by setting \`target_agent\`, or to another user by setting \`target_user\`. A user-to-user handoff lands in the recipient's global inbox, readable from any of their agents. The recipient reads it with \`server_handoff_inbox\` and \`server_handoff_read\`. Handoffs belong to the recipient's user id; agent-to-agent rows also name the target agent.`;
 }

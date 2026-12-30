@@ -5,8 +5,11 @@ import { dirname, join } from "node:path";
 import type { AssistantConfig } from "./config.ts";
 
 export type HandoffStatus = "pending" | "read" | "consumed";
-/** `agent`: another agent for the same user. `user`: another user of the same agent. */
+/** `agent`: another agent for the same user. `user`: another user, readable from any of their agents. */
 export type HandoffKind = "agent" | "user";
+
+/** `target_agent` value for user-to-user rows: the recipient's global inbox, not one agent's. */
+export const ANY_AGENT = "";
 
 /** Inbox identity: a user may have several API keys, so rows are scoped by user id. */
 export interface HandoffScope {
@@ -78,6 +81,8 @@ const MAX_SKILL_SOURCE = 64_000;
  * hash, so they fall back to the current key's hash.
  */
 const TARGET_SCOPE = "(target_user_id = ? OR (target_user_id IS NULL AND target_user_hash = ?))";
+/** A row is in an agent's inbox if addressed to that agent, or to the user's global inbox. */
+const TARGET_AGENT = "(target_agent = ? OR target_agent = '')";
 
 export function handoffFile(config: AssistantConfig): string {
   return join(config.basedir, "handoffs.db");
@@ -88,7 +93,8 @@ export function handoffFile(config: AssistantConfig): string {
  * target agents have separate session databases.
  *
  * Agent-to-agent rows target the same user id and hash on another agent.
- * User-to-user rows target another user id on the same agent. The inbox query
+ * User-to-user rows target another user id and store an empty `target_agent`:
+ * a global inbox readable from any agent that user can use. The inbox query
  * uses the user id, so any of that user's API keys can read the handoff.
  */
 export class HandoffStore {
@@ -112,6 +118,8 @@ export class HandoffStore {
     }
     this.createTables();
     if (legacy) this.migrateLegacy();
+    // User-to-user rows predating the global inbox were pinned to the sender's agent.
+    this.db.run("UPDATE handoff SET target_agent = '' WHERE kind = 'user' AND target_agent <> ''");
   }
 
   private createTables(): void {
@@ -251,7 +259,7 @@ export class HandoffStore {
     const row = this.db
       .query(
         `SELECT * FROM handoff
-         WHERE id = ? AND target_agent = ? AND ${TARGET_SCOPE}`,
+         WHERE id = ? AND ${TARGET_AGENT} AND ${TARGET_SCOPE}`,
       )
       .get(id, scope.agent, scope.userId, scope.userHash) as Record<string, unknown> | null;
     return row ? this.rowToRecord(row) : null;
@@ -269,7 +277,7 @@ export class HandoffStore {
             .query(
               `SELECT id, kind, title, source_agent, source_user_id, target_agent, status, created_at, summary
                FROM handoff
-               WHERE target_agent = ? AND ${TARGET_SCOPE}
+               WHERE ${TARGET_AGENT} AND ${TARGET_SCOPE}
                ORDER BY created_at DESC LIMIT ?`,
             )
             .all(scope.agent, scope.userId, scope.userHash, capped)
@@ -277,7 +285,7 @@ export class HandoffStore {
             .query(
               `SELECT id, kind, title, source_agent, source_user_id, target_agent, status, created_at, summary
                FROM handoff
-               WHERE target_agent = ? AND ${TARGET_SCOPE} AND status = ?
+               WHERE ${TARGET_AGENT} AND ${TARGET_SCOPE} AND status = ?
                ORDER BY created_at DESC LIMIT ?`,
             )
             .all(scope.agent, scope.userId, scope.userHash, status, capped);
@@ -298,7 +306,7 @@ export class HandoffStore {
     const row = this.db
       .query(
         `SELECT count(*) AS n FROM handoff
-         WHERE target_agent = ? AND ${TARGET_SCOPE} AND status = 'pending'`,
+         WHERE ${TARGET_AGENT} AND ${TARGET_SCOPE} AND status = 'pending'`,
       )
       .get(scope.agent, scope.userId, scope.userHash) as { n: number } | null;
     return Number(row?.n ?? 0);
@@ -308,7 +316,7 @@ export class HandoffStore {
     const result = this.db
       .prepare(
         `UPDATE handoff SET status = 'read', read_at = ?
-         WHERE id = ? AND target_agent = ? AND ${TARGET_SCOPE} AND status = 'pending'`,
+         WHERE id = ? AND ${TARGET_AGENT} AND ${TARGET_SCOPE} AND status = 'pending'`,
       )
       .run(Date.now(), id, scope.agent, scope.userId, scope.userHash);
     return result.changes > 0;
@@ -318,7 +326,7 @@ export class HandoffStore {
     const result = this.db
       .prepare(
         `UPDATE handoff SET status = 'consumed', consumed_at = ?
-         WHERE id = ? AND target_agent = ? AND ${TARGET_SCOPE} AND status IN ('pending', 'read')`,
+         WHERE id = ? AND ${TARGET_AGENT} AND ${TARGET_SCOPE} AND status IN ('pending', 'read')`,
       )
       .run(Date.now(), id, scope.agent, scope.userId, scope.userHash);
     return result.changes > 0;
@@ -336,7 +344,7 @@ export function renderHandoffMarkdown(record: HandoffRecord): string {
     `- id: ${record.id}`,
     `- kind: ${record.kind}`,
     `- from: ${record.sourceAgent} (${record.sourceUserId ?? "unknown user"})`,
-    `- to: ${record.targetAgent} (${record.targetUserId ?? "unknown user"})`,
+    `- to: ${record.targetAgent || "any agent"} (${record.targetUserId ?? "unknown user"})`,
     `- status: ${record.status}`,
     `- created_at: ${new Date(record.createdAt).toISOString()}`,
   ];

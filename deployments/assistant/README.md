@@ -44,9 +44,9 @@ client ──Bearer sk-...──> assistant :8787
   lists those ids, and the request `model` field selects one. `.env` remains the required default
   backend; `BASEDIR/agent/<id>/config.yaml` can override the backend URL, key, or model per agent.
 - Handoffs: `server_handoff_send` passes research/context to another agent (same user) or another
-  user (same agent); the recipient uses `server_handoff_inbox` / `server_handoff_read`. Handoffs live
-  in `BASEDIR/handoffs.db` (table `handoff`), scoped by recipient user id and agent, and are also
-  available over HTTP.
+  user (global inbox readable from any of their agents); the recipient uses `server_handoff_inbox` /
+  `server_handoff_read`. Handoffs live in `BASEDIR/handoffs.db` (table `handoff`), scoped by
+  recipient user id (plus target agent for agent-to-agent rows), and are also available over HTTP.
 - SOUL prompt, memory, and skills are scoped per agent (`BASEDIR/agent/<agent>/users/<user>/`).
 - `SOUL.md` is read once per process and applied to every request, including continued conversations.
   Editing it takes effect after a server/container restart; the frozen memory snapshot of old
@@ -516,8 +516,9 @@ Handoffs move context between conversations that cannot see each other:
 
 - **Agent to agent**: same user, another agent. Sessions are per agent, so this is how one agent
   tells another what it found.
-- **User to user**: same agent, another user. The recipient reads it from their own inbox the next
-  time they talk to that agent.
+- **User to user**: another user, any agent. The row has an empty `target_agent`, a global inbox the
+  recipient reads from whichever agent they use next. A recipient agent that is asked to fetch a
+  handoff by id can read it through `server_handoff_read`.
 
 Both kinds live in one central `BASEDIR/handoffs.db` (table `handoff`) with a `kind` column
 (`agent` / `user`), source and target user ids, source and target agents, a title, summary,
@@ -533,15 +534,15 @@ Server tools:
 
 | Tool | Behavior |
 | --- | --- |
-| `server_handoff_send` | Send context. Set exactly one of `target_agent` (same user, different agent) or `target_user` (same agent, different user). Targets are validated against the agents/users allowed for the calling key. Includes the last 20 source messages unless `include_transcript: false`. Add `skill: <name>` to attach one of the sender's skills; the recipient saves it with `server_skill_import`. |
-| `server_handoff_inbox` | List handoffs for the current user and agent (`pending` by default; `read`, `consumed`, `all`). Entries include `kind`, `source_agent`, and `source_user`. |
+| `server_handoff_send` | Send context. Set exactly one of `target_agent` (same user, different agent) or `target_user` (another user; stored with an empty `target_agent` so any of their agents can read it). Targets are validated against the agents/users allowed for the calling key. Includes the last 20 source messages unless `include_transcript: false`. Add `skill: <name>` to attach one of the sender's skills; the recipient saves it with `server_skill_import`. |
+| `server_handoff_inbox` | List handoffs for the current user (`pending` by default; `read`, `consumed`, `all`): rows addressed to this agent plus user-to-user rows in the global inbox. Entries include `kind`, `source_agent`, and `source_user`. |
 | `server_handoff_read` | Load one handoff, mark it read, and consume it by default (`consume: false` to keep it). |
 
 The target's system prompt shows the pending count at conversation start; the inbox tool is live,
-so new handoffs appear without restarting. A user-to-user handoff is delivered to the recipient's
-inbox on the same agent, so the recipient must have access to that agent. Use a shared agent for
-user-to-user handoff; the target user id must exist in the auth registry (Infisical secret name or
-`ASSISTANT_API_KEYS` value).
+so new handoffs appear without restarting. A user-to-user handoff goes to the recipient's global
+inbox, so it works even when sender and recipient have no agent in common; the target user id must
+exist in the auth registry (Infisical secret name or `ASSISTANT_API_KEYS` value). Rows created
+before the global inbox that were pinned to one agent are migrated to it on startup.
 
 HTTP for external harnesses (OpenCode, omp, scripts). The key identifies the recipient user; the
 `target` query selects the recipient agent:
