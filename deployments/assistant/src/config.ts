@@ -209,6 +209,24 @@ export function parseApiKeys(raw: string | undefined): Map<string, string> {
   return keys;
 }
 
+/** Infisical connection from env; null when any required variable is missing (bot instance uses this). */
+export function loadInfisicalConfig(env: Record<string, string | undefined> = process.env): InfisicalConfig | null {
+  const baseUrl = env.INFISICAL_BASE_URL?.trim();
+  const clientId = env.INFISICAL_CLIENT_ID?.trim();
+  const clientSecret = env.INFISICAL_CLIENT_SECRET?.trim();
+  const projectId = env.INFISICAL_PROJECT_ID?.trim();
+  const environment = env.INFISICAL_ENV?.trim();
+  if (!baseUrl || !clientId || !clientSecret || !projectId || !environment) return null;
+  return {
+    baseUrl: baseUrl.replace(/\/+$/, ""),
+    clientId,
+    clientSecret,
+    projectId,
+    environment,
+    secretPath: env.INFISICAL_SECRET_PATH?.trim() || "/",
+  };
+}
+
 export function loadConfig(): AssistantConfig {
   const staticKeys = parseApiKeys(process.env.ASSISTANT_API_KEYS);
   const single = process.env.ASSISTANT_API_KEY?.trim();

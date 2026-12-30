@@ -856,6 +856,29 @@ describe("linked identity", () => {
     expect(workspaceForLinkedUser("/data/agent/bot/user-bothash", "Ray")).toBe(
       join("/data/agent/bot", "user-" + keyHash("bot:Ray")),
     );
+    // A directory hash (the user's own key hash) takes precedence over the fallback.
+    expect(workspaceForLinkedUser("/data/agent/bot/user-bothash", "Ray", "rayownkeyhash123")).toBe(
+      "/data/agent/bot/user-rayownkeyhash123",
+    );
+  });
+
+  it("passes the directory hash into the per-chat workspace", async () => {
+    const cfg = await tempConfig();
+    new BotStateStore(cfg.stateFile).link("u1", "Ray");
+    stubAgent([{ id: "resp_1", output: decide("reply", { text: "ok" }) }]);
+    const fake = fakeAdapter();
+    const looked: string[] = [];
+    const runtime = createBotRuntime(cfg, fake.adapter, {
+      directoryHash: (userId) => {
+        looked.push(userId);
+        return "rayownkeyhash123";
+      },
+    });
+    await runtime.start();
+    fake.inject(message({ id: "m1", authorId: "u1" }));
+    await fake.waitForSends(1);
+    expect(looked).toEqual(["Ray"]);
+    await runtime.stop();
   });
 
   it("asserts the linked pi user header on bot requests", async () => {

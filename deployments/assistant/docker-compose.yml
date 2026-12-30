@@ -63,6 +63,18 @@ services:
       - BOT_CONTEXT_HOURS=${BOT_CONTEXT_HOURS:-24}
       - BOT_STATE_FILE=${BOT_STATE_FILE:-/data/bot/discord.json}
       - BOT_WORKSPACE=${BOT_WORKSPACE:-}
+      # Same Infisical/static-key env as the API: the bot resolves each linked
+      # pi user to that user's own key hash for shared sessions and workspaces.
+      - INFISICAL_BASE_URL=${INFISICAL_BASE_URL:-}
+      - INFISICAL_CLIENT_ID=${INFISICAL_CLIENT_ID:-}
+      - INFISICAL_CLIENT_SECRET=${INFISICAL_CLIENT_SECRET:-}
+      - INFISICAL_ENV=${INFISICAL_ENV:-}
+      - INFISICAL_PROJECT_ID=${INFISICAL_PROJECT_ID:-}
+      - INFISICAL_SECRET_PATH=${INFISICAL_SECRET_PATH:-}
+      - TOKEN_REFRESH_MS=${TOKEN_REFRESH_MS:-60000}
+      - ASSISTANT_API_KEYS=${ASSISTANT_API_KEYS:-}
+      - ASSISTANT_API_KEY=${ASSISTANT_API_KEY:-}
+      - ASSISTANT_USER=${ASSISTANT_USER:-}
     volumes:
       - pi_assistant_data:/data
     networks:

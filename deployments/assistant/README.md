@@ -668,6 +668,12 @@ workspaces belong to the linked user — not the `BOT_AGENT_USER` service accoun
 header only when the request authenticated as the bot key; other keys cannot assert an identity.
 Unlinked (temp chat) senders keep the bot's identity and persist nothing.
 
+The bot resolves each linked pi user to that user's own key hash the same way the Open WebUI bridge
+does: it reads the API's Infisical env (`INFISICAL_*`, plus `ASSISTANT_API_KEYS` / `ASSISTANT_API_KEY`
+static keys) and looks the user up in the key registry, so bot sessions, memory and workspaces are
+shared with that user's direct API use. If the user has no key anywhere, both sides fall back to the
+deterministic `bot:<user>` hash.
+
 Status reactions (where the adapter supports them): the bot reacts 👀 to the triggering message while
 it works, clears it when the reply is posted, and swaps it for ❌ if the turn fails. An adapter
 implements this with the optional `react(chatId, messageId, emoji, remove)` method.

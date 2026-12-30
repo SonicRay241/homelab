@@ -95,6 +95,25 @@ describe("resolveIdentity", () => {
     expect(identity).toEqual({ userId: "Ray", userHash: keyHash("bot:Ray") });
   });
 
+  it("reuses the linked user's own key hash when they have a registered key", () => {
+    const withKey = { ...registry, hashFor: (user: string) => (user === "Ray" ? "hash-of-ray-key" : null) };
+    const linked = resolveIdentity({
+      token: "bot-key-0123456789",
+      registry: withKey,
+      botUser: "bot",
+      assertedLink: "Ray",
+    });
+    expect(linked).toEqual({ userId: "Ray", userHash: "hash-of-ray-key" });
+    // A user with no key falls back to the deterministic bot hash.
+    const noKey = resolveIdentity({
+      token: "bot-key-0123456789",
+      registry: withKey,
+      botUser: "bot",
+      assertedLink: "Nobody",
+    });
+    expect(noKey).toEqual({ userId: "Nobody", userHash: keyHash("bot:Nobody") });
+  });
+
   it("ignores an assertion from a non-bot key or an invalid user id", () => {
     expect(
       resolveIdentity({ token: "ray-key-0123456789", registry, botUser: "bot", assertedLink: "Mallory" })?.userId,

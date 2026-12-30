@@ -5,12 +5,18 @@ import type { BotAttachment, BotMessage } from "./types.ts";
 
 /**
  * Workspace the agent uses for a bot request: a linked pi user gets their own
- * workspace (`user-<hash>` beside the bot's), matching the hash the API
- * computes for that linked identity. Unmapped users fall back to the bot's.
+ * workspace (`user-<hash>` beside the bot's). `directoryHash` is the user's
+ * own key hash when known (same rule as the API and the Open WebUI bridge);
+ * otherwise the deterministic bot-derived fallback. Unmapped users fall back
+ * to the bot's workspace.
  */
-export function workspaceForLinkedUser(botWorkspaceRoot: string, linkedUser: string | undefined): string {
+export function workspaceForLinkedUser(
+  botWorkspaceRoot: string,
+  linkedUser: string | undefined,
+  directoryHash?: string | null,
+): string {
   if (!linkedUser) return botWorkspaceRoot;
-  return join(dirname(botWorkspaceRoot), `user-${keyHash(`bot:${linkedUser}`)}`);
+  return join(dirname(botWorkspaceRoot), `user-${directoryHash || keyHash(`bot:${linkedUser}`)}`);
 }
 
 /** Longest edge of the image sent to the model; bigger images are downscaled. */

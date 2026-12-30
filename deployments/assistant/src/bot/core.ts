@@ -105,7 +105,12 @@ interface ToolCallItem {
  * upstream agent calls. Mentions (or DMs) address the bot; same-chat messages
  * during an active turn steer that turn instead of starting a second one.
  */
-export function createBotRuntime(config: BotConfig, adapter: BotAdapter): BotRuntime {
+export interface BotRuntimeOptions {
+  /** Directory hash for a pi user id, e.g. from the same Infisical key registry as the API. */
+  directoryHash?: (userId: string) => string | null;
+}
+
+export function createBotRuntime(config: BotConfig, adapter: BotAdapter, options: BotRuntimeOptions = {}): BotRuntime {
   const active = new Map<string, ActiveTurn>();
   const queue = new Map<string, BotMessage[]>();
   const store = new BotStateStore(config.stateFile);
@@ -242,7 +247,11 @@ export function createBotRuntime(config: BotConfig, adapter: BotAdapter): BotRun
 
     // Images are compressed into the agent workspace and inlined in the prompt;
     // recent-message images are stored on demand, only the triggering message is inlined.
-    const workspaceRoot = workspaceForLinkedUser(config.workspaceRoot, linkedUser);
+    const workspaceRoot = workspaceForLinkedUser(
+      config.workspaceRoot,
+      linkedUser,
+      linkedUser ? options.directoryHash?.(linkedUser) : null,
+    );
     activeWorkspaces.set(chatId, workspaceRoot);
     const inlineImages = await storeMessageImages({ message, workspaceRoot });
     const recentImageCount = context.recent.filter((entry) => (entry.attachments ?? []).length > 0).length;

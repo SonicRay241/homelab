@@ -42,7 +42,13 @@ export function resolveIdentity(options: {
   const baseUser = options.registry.resolve(options.token);
   if (!baseUser) return null;
   if (options.botUser && baseUser === options.botUser && options.assertedLink && USER_ID.test(options.assertedLink)) {
-    return { userId: options.assertedLink, userHash: keyHash(`bot:${options.assertedLink}`) };
+    // Same rule as the Open WebUI bridge: reuse the linked user's own key hash
+    // when a key exists, so bot sessions, memory and workspaces stay shared
+    // with that user's direct API use. The fallback matches what the bot computes.
+    return {
+      userId: options.assertedLink,
+      userHash: options.registry.hashFor(options.assertedLink) ?? keyHash(`bot:${options.assertedLink}`),
+    };
   }
   return { userId: baseUser, userHash: keyHash(options.token) };
 }
