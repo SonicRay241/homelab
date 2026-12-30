@@ -662,6 +662,12 @@ Admin commands (owner only unless noted): `!help`, `!whoami`, `!link <pi-user>` 
 global; with a guild id it allowlists the user only in that guild. An empty allowlist allows
 everyone; otherwise the sender must be listed globally or for the message's guild.
 
+Links drive attribution: a `!link <pi-user>`ed sender is asserted to the API as that pi user through a
+trusted header on the bot's shared key, so telemetry (`assistant.username`), sessions, memory and
+workspaces belong to the linked user — not the `BOT_AGENT_USER` service account. The API honors the
+header only when the request authenticated as the bot key; other keys cannot assert an identity.
+Unlinked (temp chat) senders keep the bot's identity and persist nothing.
+
 Status reactions (where the adapter supports them): the bot reacts 👀 to the triggering message while
 it works, clears it when the reply is posted, and swaps it for ❌ if the turn fails. An adapter
 implements this with the optional `react(chatId, messageId, emoji, remove)` method.

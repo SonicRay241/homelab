@@ -82,8 +82,8 @@ export function botTools(options: {
   adapter: BotAdapter;
   send: (chatId: string, message: BotSend) => Promise<string | null>;
   maxHistory: number;
-  /** Agent workspace where images from messages are stored for the agent to read. */
-  workspaceRoot: string;
+  /** Agent workspace where images from messages are stored for the agent to read; per chat. */
+  workspaceRoot: (chatId: string) => string;
 }): AgentTool[] {
   const history: AgentTool<typeof BotHistoryParams> = {
     name: "bot_history",
@@ -98,7 +98,9 @@ export function botTools(options: {
       const messages = await options.adapter.history(params.chat_id, limit);
       const clipped: Record<string, unknown>[] = [];
       for (const message of messages) {
-        const images = await storeMessageImages({ message, workspaceRoot: options.workspaceRoot }).catch(() => []);
+        const images = await storeMessageImages({ message, workspaceRoot: options.workspaceRoot(params.chat_id) }).catch(
+          () => [],
+        );
         clipped.push(clip(message, images.map((image) => image.path)));
       }
       return result({ success: true, chat_id: params.chat_id, messages: clipped });

@@ -7,6 +7,7 @@ import { loadBotConfig } from "../src/bot/config.ts";
 import { createBotRuntime, recentContextNote, splitContext } from "../src/bot/core.ts";
 import { BotStateStore } from "../src/bot/store.ts";
 import { keyHash } from "../src/auth/users.ts";
+import { workspaceForLinkedUser } from "../src/bot/images.ts";
 import type { BotAdapter, BotConfig, BotMessage, BotSend } from "../src/bot/types.ts";
 
 const dirs: string[] = [];
@@ -114,16 +115,19 @@ interface ScriptedResponse {
 
 interface AgentStub {
   requests: Record<string, unknown>[];
+  headers: Record<string, string>[];
   waitForRequests: (count: number) => Promise<void>;
 }
 
 /** Stubs fetch to return scripted agent responses, recording request bodies. */
 function stubAgent(responses: ScriptedResponse[]): AgentStub {
   const requests: Record<string, unknown>[] = [];
+  const headers: Record<string, string>[] = [];
   const waiters: { count: number; resolve: () => void }[] = [];
   let index = 0;
   globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
     requests.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+    headers.push({ ...(init?.headers as Record<string, string> | undefined) });
     for (const waiter of waiters.splice(0)) {
       if (requests.length >= waiter.count) waiter.resolve();
       else waiters.push(waiter);
@@ -137,7 +141,7 @@ function stubAgent(responses: ScriptedResponse[]): AgentStub {
     waiters.push({ count, resolve });
     return promise;
   };
-  return { requests, waitForRequests };
+  return { requests, headers, waitForRequests };
 }
 
 function decide(action: string, extra: Record<string, unknown> = {}): unknown[] {
@@ -843,6 +847,42 @@ describe("admin commands", () => {
       store,
     });
     expect(result.handled).toBe(false);
+  });
+});
+
+describe("linked identity", () => {
+  it("resolves the linked user's workspace from the bot workspace", () => {
+    expect(workspaceForLinkedUser("/data/agent/bot/user-bothash", undefined)).toBe("/data/agent/bot/user-bothash");
+    expect(workspaceForLinkedUser("/data/agent/bot/user-bothash", "Ray")).toBe(
+      join("/data/agent/bot", "user-" + keyHash("bot:Ray")),
+    );
+  });
+
+  it("asserts the linked pi user header on bot requests", async () => {
+    const cfg = await tempConfig();
+    new BotStateStore(cfg.stateFile).link("u1", "Ray");
+    const stub = stubAgent([{ id: "resp_1", output: decide("reply", { text: "ok" }) }]);
+    const fake = fakeAdapter();
+    const runtime = createBotRuntime(cfg, fake.adapter);
+    await runtime.start();
+    fake.inject(message({ id: "m1", authorId: "u1" }));
+    await fake.waitForSends(1);
+
+    expect(stub.headers[0]?.["x-pi-bot-user"]).toBe("Ray");
+    await runtime.stop();
+  });
+
+  it("does not assert an identity for unmapped users", async () => {
+    const cfg = await tempConfig();
+    const stub = stubAgent([{ id: "resp_1", output: decide("reply", { text: "ok" }) }]);
+    const fake = fakeAdapter();
+    const runtime = createBotRuntime(cfg, fake.adapter);
+    await runtime.start();
+    fake.inject(message({ id: "m1", authorId: "stranger" }));
+    await fake.waitForSends(1);
+
+    expect(stub.headers[0]?.["x-pi-bot-user"]).toBeUndefined();
+    await runtime.stop();
   });
 });
 

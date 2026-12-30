@@ -82,6 +82,8 @@ export interface AssistantConfig {
   allowedReasoningEfforts: ReasoningEffort[];
   /** Optional local fallback merged with Infisical secrets: client key -> user id. */
   staticKeys: Map<string, string>;
+  /** User id the shared BOT_AGENT_API_KEY maps to; trusted to act for linked users. */
+  botUser?: string | null;
 }
 
 const USER_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
@@ -217,12 +219,14 @@ export function loadConfig(): AssistantConfig {
     staticKeys.set(single, user);
   }
   // The shared bot key is a client key on the main API; the bot sends it as its bearer token.
+  let botUser: string | null = null;
   const botKey = process.env.BOT_AGENT_API_KEY?.trim();
   if (botKey) {
     if (botKey.length < 12) throw new Error("BOT_AGENT_API_KEY must be at least 12 characters");
-    const botUser = process.env.BOT_AGENT_USER?.trim() || "bot";
-    if (!USER_ID.test(botUser)) throw new Error(`Invalid BOT_AGENT_USER ${JSON.stringify(botUser)}`);
-    staticKeys.set(botKey, botUser);
+    const configuredBotUser = process.env.BOT_AGENT_USER?.trim() || "bot";
+    if (!USER_ID.test(configuredBotUser)) throw new Error(`Invalid BOT_AGENT_USER ${JSON.stringify(configuredBotUser)}`);
+    staticKeys.set(botKey, configuredBotUser);
+    botUser = configuredBotUser;
   }
 
   const modelId = (process.env.MODEL?.trim() || "beam:cloud");
@@ -274,5 +278,6 @@ export function loadConfig(): AssistantConfig {
     },
     refreshMs: Math.max(1_000, intEnv("TOKEN_REFRESH_MS", 60_000)),
     staticKeys,
+    botUser,
   };
 }

@@ -10,8 +10,8 @@ import {
 import { modelMetadata } from "./src/model.ts";
 import { createInfisicalClient } from "./src/auth/infisical.ts";
 import { isTemporaryChat, OpenwebuiDirectory, OWUI_CHAT_ID_HEADER, OWUI_EMAIL_HEADER } from "./src/auth/openwebui.ts";
-import { keyHash, requestToken, UserRegistry } from "./src/auth/users.ts";
-import { isUserAllowed, loadConfig } from "./src/config.ts";
+import { BOT_USER_HEADER, keyHash, requestToken, resolveIdentity, UserRegistry } from "./src/auth/users.ts";
+import { isUserAllowed, isValidUserId, loadConfig } from "./src/config.ts";
 import { isRecord } from "./src/guards.ts";
 import { HandoffStore, handoffFile, renderHandoffMarkdown, type HandoffStatus } from "./src/handoffs.ts";
 import {
@@ -294,9 +294,15 @@ async function handleRequest(request: Request, url: URL, requestTelemetry: Reque
     userHash = registry.hashFor(userId) ?? keyHash(`openwebui:${userId}`);
   } else {
     if (!registry.ready) return apiError("Service Unavailable: authentication backend not ready", 503, "service_unavailable");
-    userId = registry.resolve(token);
-    if (!userId) return apiError("Missing or invalid API key", 401, "invalid_api_key");
-    userHash = keyHash(token);
+    const identity = resolveIdentity({
+      token,
+      registry,
+      botUser: baseConfig.botUser,
+      assertedLink: request.headers.get(BOT_USER_HEADER),
+    });
+    if (!identity) return apiError("Missing or invalid API key", 401, "invalid_api_key");
+    userId = identity.userId;
+    userHash = identity.userHash;
   }
   requestTelemetry.span.setAttributes({ "assistant.key_hash": userHash, "assistant.username": userId });
   const allowedAgents = agents.filter((agent) => isUserAllowed(agent.config, userId));

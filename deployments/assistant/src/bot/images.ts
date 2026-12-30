@@ -1,6 +1,17 @@
 import { mkdir, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { keyHash } from "../auth/users.ts";
 import type { BotAttachment, BotMessage } from "./types.ts";
+
+/**
+ * Workspace the agent uses for a bot request: a linked pi user gets their own
+ * workspace (`user-<hash>` beside the bot's), matching the hash the API
+ * computes for that linked identity. Unmapped users fall back to the bot's.
+ */
+export function workspaceForLinkedUser(botWorkspaceRoot: string, linkedUser: string | undefined): string {
+  if (!linkedUser) return botWorkspaceRoot;
+  return join(dirname(botWorkspaceRoot), `user-${keyHash(`bot:${linkedUser}`)}`);
+}
 
 /** Longest edge of the image sent to the model; bigger images are downscaled. */
 export const MAX_IMAGE_EDGE = 1_024;

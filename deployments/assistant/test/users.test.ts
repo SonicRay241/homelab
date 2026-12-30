@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import type { InfisicalClient, SecretEntry } from "../src/auth/infisical.ts";
-import { hashToken, requestToken, UserRegistry } from "../src/auth/users.ts";
+import { hashToken, keyHash, requestToken, resolveIdentity, UserRegistry } from "../src/auth/users.ts";
 
 class FakeClient implements InfisicalClient {
   secrets: SecretEntry[] = [];
@@ -68,6 +68,43 @@ describe("UserRegistry", () => {
     const registry = new UserRegistry(new FakeClient(), 60_000);
     await expect(registry.refresh()).rejects.toThrow();
     expect(registry.ready).toBe(false);
+  });
+});
+
+describe("resolveIdentity", () => {
+  const registry = {
+    resolve: (token: string) => (token === "bot-key-0123456789" ? "bot" : token === "ray-key-0123456789" ? "Ray" : null),
+    hashFor: () => null,
+  };
+
+  it("uses the key's mapped user without a bot assertion", () => {
+    expect(resolveIdentity({ token: "ray-key-0123456789", registry })).toEqual({
+      userId: "Ray",
+      userHash: keyHash("ray-key-0123456789"),
+    });
+    expect(resolveIdentity({ token: "unknown", registry })).toBeNull();
+  });
+
+  it("honors a linked pi user asserted by the bot key", () => {
+    const identity = resolveIdentity({
+      token: "bot-key-0123456789",
+      registry,
+      botUser: "bot",
+      assertedLink: "Ray",
+    });
+    expect(identity).toEqual({ userId: "Ray", userHash: keyHash("bot:Ray") });
+  });
+
+  it("ignores an assertion from a non-bot key or an invalid user id", () => {
+    expect(
+      resolveIdentity({ token: "ray-key-0123456789", registry, botUser: "bot", assertedLink: "Mallory" })?.userId,
+    ).toBe("Ray");
+    expect(
+      resolveIdentity({ token: "bot-key-0123456789", registry, botUser: "bot", assertedLink: "../evil" })?.userId,
+    ).toBe("bot");
+    expect(
+      resolveIdentity({ token: "bot-key-0123456789", registry, botUser: null, assertedLink: "Ray" })?.userId,
+    ).toBe("bot");
   });
 });
 

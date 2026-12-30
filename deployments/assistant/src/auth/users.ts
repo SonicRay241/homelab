@@ -19,6 +19,34 @@ export function requestToken(request: Request): string {
   return (bearer ?? request.headers.get("x-api-key") ?? request.headers.get("api-key") ?? "").trim();
 }
 
+/** Header the bot sends to assert the linked pi user it acts for. */
+export const BOT_USER_HEADER = "x-pi-bot-user";
+
+export interface Identity {
+  userId: string;
+  userHash: string;
+}
+
+/**
+ * Identity for a request authenticated with `token`: the key's mapped user, or
+ * the bot's linked pi user when the bot key asserts one. The bot shares a
+ * single key across every linked platform user, so without this its telemetry,
+ * sessions and workspaces would all be attributed to the bot service account.
+ */
+export function resolveIdentity(options: {
+  token: string;
+  registry: Pick<UserRegistry, "resolve" | "hashFor">;
+  botUser?: string | null;
+  assertedLink?: string | null;
+}): Identity | null {
+  const baseUser = options.registry.resolve(options.token);
+  if (!baseUser) return null;
+  if (options.botUser && baseUser === options.botUser && options.assertedLink && USER_ID.test(options.assertedLink)) {
+    return { userId: options.assertedLink, userHash: keyHash(`bot:${options.assertedLink}`) };
+  }
+  return { userId: baseUser, userHash: keyHash(options.token) };
+}
+
 /**
  * Infisical secret name -> user id, secret value -> client API key.
  * Refreshes atomically; a failed or empty fetch keeps the last known good set.

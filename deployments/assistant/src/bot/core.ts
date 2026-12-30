@@ -1,7 +1,8 @@
 import type { AgentTool } from "@mariozechner/pi-agent-core";
+import { BOT_USER_HEADER } from "../auth/users.ts";
 import { isRecord } from "../guards.ts";
 import { handleAdminCommand, isCommand } from "./admin.ts";
-import { storeMessageImages } from "./images.ts";
+import { storeMessageImages, workspaceForLinkedUser } from "./images.ts";
 import { BotStateStore } from "./store.ts";
 import { botToolDescriptors, botTools, describeChat, executeBotTool } from "./tools.ts";
 import { REACTION_FAILED, REACTION_READ } from "./types.ts";
@@ -115,7 +116,15 @@ export function createBotRuntime(config: BotConfig, adapter: BotAdapter): BotRun
     return adapter.send(chatId, { ...message, text });
   };
 
-  const tools = botTools({ adapter, send, maxHistory: config.historyLimit, workspaceRoot: config.workspaceRoot });
+  // Workspace currently in effect per chat, so bot_history stores images where
+  // the running agent's read tool can see them (the linked user's workspace).
+  const activeWorkspaces = new Map<string, string>();
+  const tools = botTools({
+    adapter,
+    send,
+    maxHistory: config.historyLimit,
+    workspaceRoot: (chatId) => activeWorkspaces.get(chatId) ?? config.workspaceRoot,
+  });
 
   const postProgress = async (turn: ActiveTurn, chatId: string, note: string): Promise<void> => {
     const text = clipText(note, MAX_PROGRESS_CHARS);
@@ -197,7 +206,8 @@ export function createBotRuntime(config: BotConfig, adapter: BotAdapter): BotRun
     const chatId = message.chatId;
     const chatState = store.chat(chatId);
     // Unmapped whitelisted users run as a temp chat: no persisted chain.
-    const mapped = store.linkedUser(message.authorId) !== undefined;
+    const linkedUser = store.linkedUser(message.authorId);
+    const mapped = linkedUser !== undefined;
     const history = await adapter.history(chatId, 100).catch(() => [] as BotMessage[]);
     // Exclude the triggering message; it is the user prompt itself.
     const previous = history.filter((entry) => entry.id !== message.id);
@@ -232,7 +242,9 @@ export function createBotRuntime(config: BotConfig, adapter: BotAdapter): BotRun
 
     // Images are compressed into the agent workspace and inlined in the prompt;
     // recent-message images are stored on demand, only the triggering message is inlined.
-    const inlineImages = await storeMessageImages({ message, workspaceRoot: config.workspaceRoot });
+    const workspaceRoot = workspaceForLinkedUser(config.workspaceRoot, linkedUser);
+    activeWorkspaces.set(chatId, workspaceRoot);
+    const inlineImages = await storeMessageImages({ message, workspaceRoot });
     const recentImageCount = context.recent.filter((entry) => (entry.attachments ?? []).length > 0).length;
     const workspaceNote = inlineImages.length
       ? `\n\nAttached images (also saved in your workspace for look-around):\n${inlineImages
@@ -291,6 +303,7 @@ export function createBotRuntime(config: BotConfig, adapter: BotAdapter): BotRun
           headers: {
             authorization: `Bearer ${config.apiKey}`,
             "content-type": "application/json",
+            ...(linkedUser ? { [BOT_USER_HEADER]: linkedUser } : {}),
           },
           body: JSON.stringify({
             model: config.agent,
@@ -339,6 +352,7 @@ export function createBotRuntime(config: BotConfig, adapter: BotAdapter): BotRun
         if (failed && !turn.aborted) await react(REACTION_FAILED);
       }
       active.delete(chatId);
+      activeWorkspaces.delete(chatId);
       // Messages that arrived during the turn but were never injected steer the
       // next turn instead of being lost.
       if (turn.steering.length) {
