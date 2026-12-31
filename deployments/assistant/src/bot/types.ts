@@ -53,6 +53,8 @@ export interface BotSend {
  */
 export interface BotAdapter {
   readonly mode: string;
+  /** Longest single message the platform accepts (Discord 2000); longer text is sharded. */
+  readonly maxMessageLength?: number;
   start(onMessage: (message: BotMessage) => void): Promise<void>;
   stop(): Promise<void>;
   send(chatId: string, message: BotSend): Promise<string | null>;

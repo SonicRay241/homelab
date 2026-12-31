@@ -192,6 +192,7 @@ export function createDiscordAdapter(token: string): BotAdapter {
 
   return {
     mode: "discord",
+    maxMessageLength: 2_000,
     async start(callback) {
       onMessage = callback;
       stopped = false;

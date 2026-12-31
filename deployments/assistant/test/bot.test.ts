@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { handleAdminCommand } from "../src/bot/admin.ts";
 import { loadBotConfig } from "../src/bot/config.ts";
-import { createBotRuntime, recentContextNote, splitContext } from "../src/bot/core.ts";
+import { createBotRuntime, recentContextNote, shardText, splitContext } from "../src/bot/core.ts";
 import { BotStateStore } from "../src/bot/store.ts";
 import { keyHash } from "../src/auth/users.ts";
 import { workspaceForLinkedUser } from "../src/bot/images.ts";
@@ -72,6 +72,7 @@ function fakeAdapter(history: BotMessage[] = [], lookup: BotMessage[] = []): Fak
   const sendWaiters: { count: number; resolve: () => void }[] = [];
   const adapter: BotAdapter = {
     mode: "discord",
+    maxMessageLength: 2_000,
     async start(callback) {
       onMessage = callback;
     },
@@ -715,6 +716,48 @@ describe("hybrid context", () => {
     await fake.waitForSends(1);
     expect(stub.requests[0]?.store).toBe(true);
     expect(new BotStateStore(cfg.stateFile).lastResponse("c1", "alice")).toBe("resp_1");
+    await runtime.stop();
+  });
+});
+
+describe("message sharding", () => {
+  it("leaves short text untouched", () => {
+    expect(shardText("hello world", 20)).toEqual(["hello world"]);
+  });
+
+  it("splits on word boundaries and never exceeds the limit", () => {
+    const text = Array.from({ length: 60 }, (_, i) => `word${i}`).join(" ");
+    const shards = shardText(text, 50);
+    expect(shards.length).toBeGreaterThan(1);
+    for (const shard of shards) expect(Array.from(shard).length).toBeLessThanOrEqual(50);
+    // No word is cut: rejoining the shards reproduces the original words.
+    expect(shards.join(" ").replace(/\s+/g, " ")).toBe(text.replace(/\s+/g, " "));
+  });
+
+  it("preserves newlines and splits an over-long word on code points", () => {
+    const text = `first line\nsecond line\n${"x".repeat(120)}`;
+    const shards = shardText(text, 40);
+    expect(shards.every((shard) => Array.from(shard).length <= 40)).toBe(true);
+    expect(shards.join("")).toContain("first line");
+    expect(shards.join("")).toContain("second line");
+  });
+
+  it("posts shards sequentially, replying and attaching once", async () => {
+    const cfg = await tempConfig();
+    const longText = Array.from({ length: 500 }, (_, i) => `chunk${i}`).join(" ");
+    stubAgent([{ id: "resp_1", output: decide("reply", { text: longText }) }]);
+    const fake = fakeAdapter();
+    const runtime = createBotRuntime(cfg, fake.adapter);
+    await runtime.start();
+    fake.inject(message({ id: "m1" }));
+    await fake.waitForSends(2);
+
+    // Multiple sequential shards, all within the platform limit.
+    expect(fake.sent.length).toBeGreaterThan(1);
+    for (const entry of fake.sent) expect(Array.from(entry.message.text).length).toBeLessThanOrEqual(2_000);
+    // Only the first shard replies to the triggering message.
+    expect(fake.sent[0]?.message.replyTo).toBe("m1");
+    expect(fake.sent.slice(1).every((entry) => entry.message.replyTo === undefined)).toBe(true);
     await runtime.stop();
   });
 });

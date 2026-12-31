@@ -45,6 +45,61 @@ function clipText(text: string, limit: number): string {
   return chars.length > limit ? `${chars.slice(0, limit).join("")}…` : text;
 }
 
+/** Splits an over-long token on code points so one giant word still makes progress. */
+function splitLongWord(word: string, limit: number): string[] {
+  const chars = Array.from(word);
+  const parts: string[] = [];
+  for (let start = 0; start < chars.length; start += limit) {
+    parts.push(chars.slice(start, start + limit).join(""));
+  }
+  return parts;
+}
+
+/**
+ * Splits text into platform-sized shards on word boundaries, so a shard never
+ * cuts mid-word. Words joined by newlines keep their line breaks; a single
+ * word longer than the limit is only then split on code points. Returns
+ * untouched text when it already fits.
+ */
+export function shardText(text: string, limit: number): string[] {
+  if (limit <= 0) return [text];
+  const length = Array.from(text).length;
+  if (length <= limit) return [text];
+
+  const shards: string[] = [];
+  let current = "";
+  const flush = (): void => {
+    if (current) shards.push(current);
+    current = "";
+  };
+  // Split on whitespace runs, keeping enough structure to rebuild lines.
+  const tokens = text.split(/(\s+)/).filter((token) => token.length > 0);
+  for (const token of tokens) {
+    if (/^\s+$/.test(token)) {
+      // Whitespace attaches to the current shard (newlines are preserved).
+      if (Array.from(current + token).length <= limit) current += token;
+      else flush();
+      continue;
+    }
+    const candidate = current + token;
+    if (Array.from(candidate).length <= limit) {
+      current = candidate;
+      continue;
+    }
+    flush();
+    if (Array.from(token).length <= limit) {
+      current = token;
+      continue;
+    }
+    // A single word longer than the limit: code-point split, keeping the last part open.
+    const parts = splitLongWord(token, limit);
+    for (const part of parts.slice(0, -1)) shards.push(part);
+    current = parts[parts.length - 1] ?? "";
+  }
+  flush();
+  return shards.map((shard) => shard.replace(/\s+$/, "")).filter((shard) => shard.length > 0);
+}
+
 interface ActiveTurn {
   turn: number;
   /** Progress message id posted/edited for this turn, if any. */
@@ -116,9 +171,26 @@ export function createBotRuntime(config: BotConfig, adapter: BotAdapter, options
   const store = new BotStateStore(config.stateFile);
   let turnCounter = 0;
 
+  /**
+   * Posts a message, sharding text that exceeds the platform's limit into
+   * sequential sends (each waits for the previous). Returns the first message
+   * id, or the only id when there was a single shard. Attachments ride with
+   * the last shard; only the first shard is a reply.
+   */
   const send = async (chatId: string, message: BotSend): Promise<string | null> => {
-    const text = clipText(message.text, MAX_REPLY_CHARS);
-    return adapter.send(chatId, { ...message, text });
+    const limit = Math.max(1, adapter.maxMessageLength ?? MAX_REPLY_CHARS);
+    const shards = shardText(message.text, limit);
+    let firstId: string | null = null;
+    for (const [index, shard] of shards.entries()) {
+      const last = index === shards.length - 1;
+      const id = await adapter.send(chatId, {
+        text: shard,
+        ...(index === 0 && message.replyTo ? { replyTo: message.replyTo } : {}),
+        ...(last && message.attachments ? { attachments: message.attachments } : {}),
+      });
+      if (index === 0) firstId = id;
+    }
+    return firstId;
   };
 
   // Workspace currently in effect per chat, so bot_history stores images where
