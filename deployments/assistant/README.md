@@ -652,6 +652,14 @@ BOT_STATE_FILE=                  # links/allowlist/conversations (default $BASED
 BOT_WORKSPACE=                   # image/workspace root (default the bot key's pi-user workspace)
 ```
 
+A second bot instance runs from the same compose file (`pi-assistant-bot-2`) with the same
+variables under a `_2` suffix: `BOT_MODE_2`, `BOT_TOKEN_2`, `BOT_AGENT_2`, `BOT_AGENT_API_URL_2`,
+`BOT_HISTORY_LIMIT_2`, `BOT_COMMAND_PREFIX_2`, `BOT_CONTEXT_HOURS_2`, `BOT_STATE_FILE_2`,
+`BOT_WORKSPACE_2`. Shared values (`BOT_AGENT_API_KEY`, `OWNER_ID`, `INFISICAL_*`) are not
+suffixed. Give each instance its own `BOT_STATE_FILE` (the compose default already differs:
+`/data/bot/discord.json` vs `/data/bot/discord-2.json`) so links, allowlists and conversation
+chains do not collide.
+
 In a guild the bot only answers messages that **mention it**; direct messages are always answered.
 This is what the adapter sets as `mentionsBot`/`isDm` on inbound messages.
 
