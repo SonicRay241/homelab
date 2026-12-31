@@ -236,12 +236,16 @@ bun run cli set research allowedReasoningEfforts low,high
 bun run cli allow research bob
 bun run cli deny research mallory
 bun run cli validate
+bun run cli rename research advisor
 bun run cli remove research --yes
 ```
 
 `new` creates `SOUL.md`, `config.example.yaml`, and `mcp.example.json` (and `config.yaml` when
 flags are given). `show` masks `apiKey`. `allow`/`deny` edit the YAML access lists and keep them
 mutually exclusive. `validate` checks both `config.yaml` and the active `mcp.json`.
+`rename` moves the agent directory and updates the stored agent id in that agent's session and
+handoff databases; restart the server to pick it up. `SOUL.md` is left untouched unless
+`--update-soul` is given, which replaces every occurrence of the old name with the new one.
 
 ## Agents and model selection
 

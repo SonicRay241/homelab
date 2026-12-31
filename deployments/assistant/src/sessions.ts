@@ -752,6 +752,13 @@ export class SessionStore {
     return { archivedTurns: archivable, documentPath };
   }
 
+  /** Updates the agent id stored on this agent's rows after its directory is renamed. */
+  renameAgent(from: string, to: string): void {
+    this.db.run("UPDATE session SET agent_id = ? WHERE agent_id = ?", [to, from]);
+    this.db.run("UPDATE conversation SET agent_id = ? WHERE agent_id = ?", [to, from]);
+    this.db.run("UPDATE compaction SET agent_id = ? WHERE agent_id = ?", [to, from]);
+  }
+
   close(): void {
     this.db.close();
   }

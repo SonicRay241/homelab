@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { loadAgentOverrides, writeAgentOverrides, type AgentOverrides } from "./src/agent-config.ts";
 import { resolveBasedir, resolveAgentsDir } from "./src/basedir.ts";
@@ -10,6 +10,8 @@ import {
   type ReasoningEffort,
 } from "./src/config.ts";
 import { mcpConfigFile, parseMcpConfig } from "./src/mcp.ts";
+import { HandoffStore } from "./src/handoffs.ts";
+import { SessionStore } from "./src/sessions.ts";
 
 const CONFIG_EXAMPLE = `# Optional per-agent overrides. Everything unset comes from .env.
 # This file is gitignored because apiKey is usually a secret.
@@ -301,6 +303,43 @@ function cmdAccess(positionals: string[], mode: "allow" | "deny"): void {
   console.log(`${mode} ${name}: ${users.join(", ")}`);
 }
 
+// ponytail: rename is an mv + state update; the running server must be restarted to pick it up.
+function cmdRename(positionals: string[], flags: Map<string, string | true>): void {
+  const [from, to] = positionals;
+  if (!from || !to) throw new Error("usage: bun run cli.ts rename <agent> <new-name> [--update-soul]");
+  if (!isValidUserId(to)) throw new Error(`invalid agent name ${JSON.stringify(to)}`);
+  const oldDir = requireAgent(from);
+  if (from === to) throw new Error(`agent already named: ${to}`);
+  const newDir = agentPath(to);
+  if (existsSync(newDir)) throw new Error(`agent already exists: ${to}`);
+
+  renameSync(oldDir, newDir);
+
+  // ponytail: plain substring replace, so a name inside a longer word is rewritten too.
+  const soulFile = join(newDir, "SOUL.md");
+  const soul = readFileSync(soulFile, "utf8");
+  const updated = flags.get("update-soul") === true ? soul.replaceAll(from, to) : soul;
+  if (updated !== soul) writeFileSync(soulFile, updated, "utf8");
+
+  // Session rows are also queried by agent_id; a renamed agent must not orphan its history.
+  const sessionsFile = join(newDir, "sessions.db");
+  if (existsSync(sessionsFile)) {
+    const store = new SessionStore(sessionsFile);
+    store.renameAgent(from, to);
+    store.close();
+  }
+
+  // Handoff rows store agent ids as text, in one database shared by all agents.
+  const handoffsFile = join(resolveBasedir(), "handoffs.db");
+  if (existsSync(handoffsFile)) {
+    const store = new HandoffStore(handoffsFile);
+    store.renameAgent(from, to);
+    store.close();
+  }
+
+  console.log(`renamed ${from} -> ${to}${updated !== soul ? " (SOUL.md updated)" : ""}`);
+}
+
 function cmdRemove(positionals: string[], flags: Map<string, string | true>): void {
   const name = positionals[0];
   if (!name) throw new Error("usage: bun run cli.ts remove <agent> --yes");
@@ -364,6 +403,9 @@ function main(): void {
       case "remove":
         cmdRemove(positionals, flags);
         break;
+      case "rename":
+        cmdRename(positionals, flags);
+        break;
       case "validate":
         cmdValidate();
         break;
@@ -371,7 +413,7 @@ function main(): void {
         console.log(JSON.stringify({ basedir: resolveBasedir(), agentsDir: resolveAgentsDir(resolveBasedir()) }));
         break;
       default:
-        console.error(`usage: bun run cli.ts <list|new|show|set|unset|allow|deny|remove|validate|path>`);
+        console.error(`usage: bun run cli.ts <list|new|show|set|unset|allow|deny|remove|rename|validate|path>`);
         process.exitCode = 1;
     }
   } catch (error) {

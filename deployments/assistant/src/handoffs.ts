@@ -255,6 +255,12 @@ export class HandoffStore {
     };
   }
 
+  /** Repoints handoff rows at a renamed agent so pending inbox/delivery keep resolving. */
+  renameAgent(from: string, to: string): void {
+    this.db.run("UPDATE handoff SET source_agent = ? WHERE source_agent = ?", [to, from]);
+    this.db.run("UPDATE handoff SET target_agent = ? WHERE target_agent = ?", [to, from]);
+  }
+
   get(id: string, scope: HandoffScope): HandoffRecord | null {
     const row = this.db
       .query(

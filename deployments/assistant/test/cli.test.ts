@@ -1,8 +1,11 @@
 import { afterEach, describe, expect, it } from "bun:test";
+import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadAgentOverrides } from "../src/agent-config.ts";
+import { HandoffStore } from "../src/handoffs.ts";
+import { SessionStore } from "../src/sessions.ts";
 
 const dirs: string[] = [];
 
@@ -92,6 +95,71 @@ describe("agent CLI", () => {
 
     expect((await cli(["remove", "research"], base)).code).toBe(1);
     expect((await cli(["remove", "research", "--yes"], base)).code).toBe(0);
+  });
+
+  it("renames an agent and updates SOUL.md and session state", async () => {
+    const base = await basedir();
+    const created = await cli(["new", "research", "--soul", "You are research. Stay terse."], base);
+    expect(created.code).toBe(0);
+    const agentDir = join(base, "agent", "research");
+    const store = new SessionStore(join(agentDir, "sessions.db"));
+    store.save({
+      responseId: "resp_1",
+      conversationId: "conv_1",
+      userHash: "hash",
+      agentId: "research",
+      createdAt: 1,
+      systemPrompt: "sys",
+      response: {},
+      messages: [],
+      replay: false,
+    });
+    store.close();
+    const handoffs = new HandoffStore(join(base, "handoffs.db"));
+    handoffs.create({
+      kind: "agent",
+      sourceUserId: "alice",
+      sourceUserHash: "hash",
+      targetUserId: "alice",
+      targetUserHash: "hash",
+      sourceAgent: "research",
+      targetAgent: "research",
+      title: "note",
+      summary: "pending for research",
+    });
+    handoffs.close();
+
+    const renamed = await cli(["rename", "research", "advisor"], base);
+    expect(renamed.code).toBe(0);
+    expect(renamed.out).toContain("renamed research -> advisor");
+    expect(renamed.out).not.toContain("SOUL.md updated");
+
+    const newDir = join(base, "agent", "advisor");
+    expect(existsSync(join(agentDir, "SOUL.md"))).toBe(false);
+    // Default: SOUL.md is moved as-is, the user decides whether to rewrite it.
+    expect(await readFile(join(newDir, "SOUL.md"), "utf8")).toBe("You are research. Stay terse.");
+
+    const after = new SessionStore(join(newDir, "sessions.db"));
+    expect(after.get("resp_1", "hash")?.agentId).toBe("advisor");
+    after.close();
+
+    const handoffsAfter = new HandoffStore(join(base, "handoffs.db"));
+    const scope = { userId: "alice", userHash: "hash", agent: "advisor" };
+    expect(handoffsAfter.countPending(scope)).toBe(1);
+    expect(handoffsAfter.list(scope)[0]?.source_agent).toBe("advisor");
+    handoffsAfter.close();
+
+    await cli(["new", "temp", "--soul", "You are temp."], base);
+    const withSoul = await cli(["rename", "temp", "tmp", "--update-soul"], base);
+    expect(withSoul.code).toBe(0);
+    expect(withSoul.out).toContain("SOUL.md updated");
+    expect(await readFile(join(base, "agent", "tmp", "SOUL.md"), "utf8")).toBe("You are tmp.");
+
+    expect((await cli(["rename", "advisor", "advisor"], base)).code).toBe(1);
+    expect((await cli(["rename", "advisor", "bad:name"], base)).code).toBe(1);
+    await cli(["new", "other"], base);
+    expect((await cli(["rename", "advisor", "other"], base)).code).toBe(1);
+    expect((await cli(["rename", "missing", "whatever"], base)).code).toBe(1);
   });
 
   it("prints the resolved BASEDIR paths", async () => {
