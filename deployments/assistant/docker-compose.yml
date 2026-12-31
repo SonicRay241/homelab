@@ -50,6 +50,9 @@ services:
     depends_on:
       - pi-assistant
     command: ["bun", "run", "bot.ts"]
+    # The bot serves no HTTP: the image healthcheck (port 8787 /health) does not apply.
+    healthcheck:
+      disable: true
     environment:
       # Bot instance: connects a platform (discord now) to the API above.
       - BOT_MODE=${BOT_MODE:-discord}

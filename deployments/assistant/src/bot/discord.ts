@@ -138,16 +138,39 @@ export function createDiscordAdapter(token: string): BotAdapter {
         ws?.close();
       } else if (op === 0 && packet.t === "READY" && isRecord(packet.d)) {
         botId = isRecord(packet.d.user) && typeof packet.d.user.id === "string" ? packet.d.user.id : null;
+        console.log(`[bot:discord] gateway ready as ${botId ?? "unknown"}`);
       } else if (op === 0 && packet.t === "MESSAGE_CREATE" && isRecord(packet.d)) {
         const channelId = typeof packet.d.channel_id === "string" ? packet.d.channel_id : "";
         const message = channelId ? toMessage(packet.d, channelId, botId) : null;
         // Ignore bots, webhooks and empty messages.
-        if (message && !message.fromBot && message.text) onMessage?.(message);
+        if (message && !message.fromBot) {
+          if (!message.text) {
+            // Empty content means the Message Content intent is not enabled for this bot.
+            if (message.mentionsBot || message.isDm) {
+              console.warn(
+                `[bot:discord] addressed message ${message.id} arrived without text; ` +
+                  "enable the Message Content privileged intent in the Developer Portal",
+              );
+            }
+            return;
+          }
+          if (message.mentionsBot || message.isDm) {
+            console.log(`[bot:discord] inbound chat=${channelId} id=${message.id} dm=${message.isDm === true}`);
+            onMessage?.(message);
+          }
+        }
+      } else if (op === 0 && packet.t === "INVALID_SESSION") {
+        console.warn("[bot:discord] gateway invalid session, reconnecting");
+        ws?.close();
       }
     });
-    ws.addEventListener("close", () => {
+    ws.addEventListener("error", (event) => {
+      console.error(`[bot:discord] gateway socket error: ${String(event)}`);
+    });
+    ws.addEventListener("close", (event) => {
       clearInterval(heartbeat);
       heartbeat = undefined;
+      console.warn(`[bot:discord] gateway closed code=${event.code} reason=${event.reason || "-"}`);
       if (!stopped) setTimeout(() => void startGateway(), 3_000);
     });
   }
@@ -161,6 +184,10 @@ export function createDiscordAdapter(token: string): BotAdapter {
       if (gatewayUrl) connect(gatewayUrl);
     } catch (error) {
       console.error(`[bot:discord] gateway connect failed: ${String(error)}`);
+      if (!stopped) setTimeout(() => void startGateway(), 5_000);
+    }
+    if (!gatewayUrl) {
+      console.error("[bot:discord] gateway lookup returned no url; retrying");
       if (!stopped) setTimeout(() => void startGateway(), 5_000);
     }
   }
@@ -181,6 +208,10 @@ export function createDiscordAdapter(token: string): BotAdapter {
     },
     async send(chatId: string, message: BotSend): Promise<string | null> {
       const attachments = message.attachments ?? [];
+      if (!message.text.trim() && attachments.length === 0) {
+        console.warn("[bot:discord] refusing to send an empty message");
+        return null;
+      }
       if (attachments.length) {
         const form = new FormData();
         const payload: Record<string, unknown> = { content: message.text, attachments: [] };

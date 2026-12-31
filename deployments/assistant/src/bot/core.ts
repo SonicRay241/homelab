@@ -159,7 +159,10 @@ export function createBotRuntime(config: BotConfig, adapter: BotAdapter, options
             text: call.args.text,
             replyTo,
             ...(Array.isArray(call.args.attachments) ? { attachments: call.args.attachments } : {}),
-          }).catch(() => null);
+          }).catch((error: unknown) => {
+            console.error(`[bot:${config.mode}] reply delivery failed for chat ${chatId}: ${String(error)}`);
+            return null;
+          });
           replied = true;
           finished = true;
         } else if (action === "continue") {
@@ -206,6 +209,13 @@ export function createBotRuntime(config: BotConfig, adapter: BotAdapter, options
     return { text, calls };
   };
 
+  /** Errors thrown before a turn's own try block must not vanish as unhandled rejections. */
+  const startTurn = (message: BotMessage): void => {
+    void runTurn(message).catch((error: unknown) => {
+      console.error(`[bot:${config.mode}] turn crashed before reaching the agent: ${String(error)}`);
+    });
+  };
+
   /** Runs one queued message as a bot turn against the main API. */
   const runTurn = async (message: BotMessage): Promise<void> => {
     const chatId = message.chatId;
@@ -219,6 +229,10 @@ export function createBotRuntime(config: BotConfig, adapter: BotAdapter, options
     const context = splitContext(previous, Date.now(), config.contextHours, config.historyLimit);
     const turn: ActiveTurn = { turn: ++turnCounter, progressId: null, steering: [], aborted: false };
     active.set(chatId, turn);
+    console.log(
+      `[bot:${config.mode}] turn start chat=${chatId} author=${message.authorId} mapped=${mapped} ` +
+        `identity=${linkedUser ?? "none"} key=${chatState.conversationKey}`,
+    );
 
     // Status reaction: 👀 while the turn runs, swapped for ❌ on failure and
     // cleared on success (the reply itself is the signal).
@@ -351,6 +365,10 @@ export function createBotRuntime(config: BotConfig, adapter: BotAdapter, options
         }
         const { text, calls } = parseResponse(data);
         if (text.trim()) lastText = text;
+        console.log(
+          `[bot:${config.mode}] round=${round} chat=${chatId} calls=${calls.map((c) => c.name).join(",") || "none"} ` +
+            `text=${Array.from(text.trim()).length}`,
+        );
         if (!calls.length) {
           finished = true;
           break;
@@ -361,9 +379,15 @@ export function createBotRuntime(config: BotConfig, adapter: BotAdapter, options
         if (finished) break;
         pending = result.outputs;
       }
+      if (!replied && !lastText.trim()) {
+        console.warn(`[bot:${config.mode}] turn produced no reply chat=${chatId}`);
+      }
       // A plain text answer with no explicit decision still answers the original text.
       if (!replied && lastText.trim()) {
-        await send(chatId, { text: lastText, replyTo: message.id }).catch(() => null);
+        await send(chatId, { text: lastText, replyTo: message.id }).catch((error: unknown) => {
+          console.error(`[bot:${config.mode}] reply delivery failed for chat ${chatId}: ${String(error)}`);
+          return null;
+        });
       }
     } catch (error) {
       failed = true;
@@ -384,7 +408,7 @@ export function createBotRuntime(config: BotConfig, adapter: BotAdapter, options
         queue.set(chatId, [...turn.steering, ...(queue.get(chatId) ?? [])]);
       }
       const next = queue.get(chatId)?.shift();
-      if (next) void runTurn(next);
+      if (next) void startTurn(next);
       else queue.delete(chatId);
     }
   };
@@ -396,7 +420,11 @@ export function createBotRuntime(config: BotConfig, adapter: BotAdapter, options
     if (isCommand(message, config.commandPrefix)) {
       const result = handleAdminCommand({ message, config, store });
       if (result.handled) {
-        if (result.reply) void send(message.chatId, { text: result.reply, replyTo: message.id }).catch(() => null);
+        if (result.reply) {
+          void send(message.chatId, { text: result.reply, replyTo: message.id }).catch((error: unknown) =>
+            console.error(`[bot:${config.mode}] command reply failed for chat ${message.chatId}: ${String(error)}`),
+          );
+        }
         return;
       }
     }
@@ -417,7 +445,7 @@ export function createBotRuntime(config: BotConfig, adapter: BotAdapter, options
     list.push(message);
     queue.set(message.chatId, list);
     // Shift the starting message out so the turn's cleanup does not run it twice.
-    if (list.length === 1) void runTurn(list.shift()!);
+    if (list.length === 1) void startTurn(list.shift()!);
   };
 
   return {
