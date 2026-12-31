@@ -863,6 +863,7 @@ describe("SOUL.md hot swap", () => {
     expect(prompt).toContain("You are v2.");
     expect(prompt).not.toContain("You are v1.");
     expect(prompt).toContain("server_session_search");
+    expect(prompt).toContain("server_session_recent");
     expect(prompt).not.toContain("late memory");
     expect(sessions.get(String(first.id), "hash")?.systemPrompt).toContain("You are v1.");
   });

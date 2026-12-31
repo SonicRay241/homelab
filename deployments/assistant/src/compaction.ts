@@ -110,7 +110,7 @@ export function compactionMessage(summary: string): Message {
       `${COMPACTION_PREFIX}\n` +
       `Earlier turns were compacted into this handoff summary. Treat it as reference; the recent turns stay verbatim.\n` +
       `To recover details that are not in this summary:\n` +
-      `- \`server_session_search\` searches this user's persisted conversations and returns the matched turn with surrounding messages; pass \`response_id\` to narrow it.\n` +
+      `- \`server_session_recent\` lists the user's last conversations (prose only, no tool traffic); \`server_session_search\` searches the persisted history and returns the matched turn with surrounding messages, tolerating typos, and accepts \`conversation_id\` or \`response_id\` to narrow it.\n` +
       `- \`server_handoff_inbox\` / \`server_handoff_read\` load handoffs and post-compaction markdown documents shared between agents or users.\n` +
       `- \`server_skill_search\` / \`server_skill_read\` load shared skill documents, including imported handoffs.\n` +
       `- Archived raw transcript documents live under \`documents/\` in the workspace.\n` +

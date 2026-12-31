@@ -9,6 +9,9 @@ import type { AssistantConfig } from "./config.ts";
 const MAX_SEARCH_TEXT = 500_000;
 const CONTEXT_TEXT_LIMIT = 1_000;
 const REPLAY_CANDIDATES = 20;
+// ponytail: fuzzy fallback scans the newest N message rows; switch to an FTS5 table if history outgrows it.
+const FUZZY_SCAN_ROWS = 5_000;
+const RECENT_CHARS = 4_000;
 
 export interface SessionRecord {
   responseId: string;
@@ -81,6 +84,22 @@ export interface SessionContextMessage {
   text: string;
 }
 
+export interface RecentConversationMessage {
+  role: "user" | "assistant";
+  text: string;
+}
+
+export interface RecentConversation {
+  conversation_id: string;
+  updated_at: number;
+  /** User/assistant text only: tool calls, tool results, and thinking are stripped. */
+  messages: RecentConversationMessage[];
+  /** True when older messages were dropped by the per-conversation character budget. */
+  truncated: boolean;
+  /** Workspace markdown holding turns archived after compaction; read it with `server_read`. */
+  document_path?: string;
+}
+
 export function sessionFile(config: AssistantConfig): string {
   return join(config.agentDir, "sessions.db");
 }
@@ -124,6 +143,48 @@ function truncate(value: string, limit = CONTEXT_TEXT_LIMIT): string {
   // Array.from avoids splitting a surrogate pair at the limit.
   const chars = Array.from(value);
   return chars.length > limit ? `${chars.slice(0, limit).join("")}…` : value;
+}
+
+/** Portable text of one message: user/assistant prose only, no tool calls, results, or thinking. */
+function conversationText(message: Message): string {
+  if (message.role === "user") return contentText(message.content).trim();
+  if (message.role !== "assistant") return "";
+  return message.content
+    .flatMap((part) => (part.type === "text" ? [part.text] : []))
+    .join("\n")
+    .trim();
+}
+
+/** Levenshtein distance capped at `max`, so long words bail out early. */
+function editDistance(a: string, b: string, max: number): number {
+  if (Math.abs(a.length - b.length) > max) return max + 1;
+  let previous = Array.from({ length: b.length + 1 }, (_, index) => index);
+  for (let i = 1; i <= a.length; i++) {
+    const current = [i];
+    let rowMin = i;
+    for (let j = 1; j <= b.length; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      const value = Math.min(previous[j]! + 1, current[j - 1]! + 1, previous[j - 1]! + cost);
+      current.push(value);
+      if (value < rowMin) rowMin = value;
+    }
+    if (rowMin > max) return max + 1;
+    previous = current;
+  }
+  return previous[b.length]!;
+}
+
+/** Smallest edit distance from `token` to any word, or undefined when nothing is close enough. */
+function bestTokenDistance(token: string, words: string[]): number | undefined {
+  const allowed = token.length >= 4 ? 1 : 0;
+  let best: number | undefined;
+  for (const word of words) {
+    if (word === token) return 0;
+    if (allowed === 0) continue;
+    const distance = editDistance(token, word, allowed);
+    if (distance <= allowed && (best === undefined || distance < best)) best = distance;
+  }
+  return best;
 }
 
 function fingerprint(message: Message, visibleOnly: boolean): string | undefined {
@@ -599,7 +660,13 @@ export class SessionStore {
     };
   }
 
-  search(userHash: string, query: string, limit = 5, responseId?: string): SessionSearchResult[] {
+  search(
+    userHash: string,
+    query: string,
+    limit = 5,
+    responseId?: string,
+    conversationId?: string,
+  ): SessionSearchResult[] {
     const needle = query.trim();
     if (!needle) return [];
     const capped = Math.max(1, Math.min(20, Math.floor(limit)));
@@ -610,23 +677,166 @@ export class SessionStore {
          WHERE s.user_hash = ?
            AND instr(lower(c.search_text), lower(?)) > 0
            AND (? IS NULL OR s.response_id = ?)
+           AND (? IS NULL OR s.conversation_id = ?)
          ORDER BY s.created_at DESC, c.seq ASC
          LIMIT ?`,
       )
-      .all(userHash, needle, responseId ?? null, responseId ?? null, capped) as {
+      .all(
+        userHash,
+        needle,
+        responseId ?? null,
+        responseId ?? null,
+        conversationId ?? null,
+        conversationId ?? null,
+        capped,
+      ) as {
       response_id: string;
       conversation_id: string;
       created_at: number;
       id: number;
       search_text: string;
     }[];
-    return rows.map((row) => ({
+    const hits = rows.map((row) => ({
       response_id: row.response_id,
       conversation_id: row.conversation_id,
       created_at: row.created_at,
       message_id: row.id,
       snippet: snippet(row.search_text, needle),
     }));
+    return hits.length ? hits : this.searchFuzzy(userHash, needle, capped, responseId, conversationId);
+  }
+
+  /**
+   * Typo/multi-word tolerant fallback, used only when exact matching finds nothing:
+   * every query token must fuzzy-match a message token (allowing one edits for length ≥ 4),
+   * and hits are ranked by how close the matched tokens are.
+   */
+  private searchFuzzy(
+    userHash: string,
+    query: string,
+    limit: number,
+    responseId?: string,
+    conversationId?: string,
+  ): SessionSearchResult[] {
+    const tokens = query
+      .toLowerCase()
+      .split(/[^\p{L}\p{N}]+/u)
+      .filter(Boolean);
+    if (!tokens.length) return [];
+    const rows = this.db
+      .query(
+        `SELECT s.response_id, s.conversation_id, s.created_at, c.id, c.search_text
+         FROM chat_log c JOIN session s ON s.response_id = c.session_id
+         WHERE s.user_hash = ?
+           AND c.role IN ('user', 'assistant')
+           AND (? IS NULL OR s.response_id = ?)
+           AND (? IS NULL OR s.conversation_id = ?)
+         ORDER BY s.created_at DESC, c.id DESC
+         LIMIT ?`,
+      )
+      .all(
+        userHash,
+        responseId ?? null,
+        responseId ?? null,
+        conversationId ?? null,
+        conversationId ?? null,
+        FUZZY_SCAN_ROWS,
+      ) as {
+      response_id: string;
+      conversation_id: string;
+      created_at: number;
+      id: number;
+      search_text: string;
+    }[];
+    const scored: { hit: SessionSearchResult; score: number }[] = [];
+    for (const row of rows) {
+      const words = row.search_text
+        .toLowerCase()
+        .split(/[^\p{L}\p{N}]+/u)
+        .filter(Boolean);
+      if (!words.length) continue;
+      let score = 0;
+      let matched = true;
+      for (const token of tokens) {
+        const best = bestTokenDistance(token, words);
+        if (best === undefined) {
+          matched = false;
+          break;
+        }
+        score += best;
+      }
+      if (!matched) continue;
+      scored.push({
+        score,
+        hit: {
+          response_id: row.response_id,
+          conversation_id: row.conversation_id,
+          created_at: row.created_at,
+          message_id: row.id,
+          snippet: truncate(row.search_text, 240),
+        },
+      });
+    }
+    return scored
+      .sort((a, b) => a.score - b.score || b.hit.created_at - a.hit.created_at)
+      .slice(0, limit)
+      .map((entry) => entry.hit);
+  }
+
+  /**
+   * The last `limit` conversations of this user, newest first, with user and assistant
+   * text only. Tool calls, tool results, and thinking are dropped so the transcript
+   * stays portable between harnesses with different tool sets.
+   */
+  recent(userHash: string, limit = 5, maxChars = RECENT_CHARS): RecentConversation[] {
+    const capped = Math.max(1, Math.min(20, Math.floor(limit)));
+    const rows = this.db
+      .query(
+        `SELECT id AS conversation_id, updated_at FROM conversation
+         WHERE user_hash = ? ORDER BY updated_at DESC LIMIT ?`,
+      )
+      .all(userHash, capped) as { conversation_id: string; updated_at: number }[];
+    return rows
+      .map((row) => this.conversation(userHash, row.conversation_id, maxChars))
+      .filter((entry): entry is RecentConversation => entry !== null);
+  }
+
+  /** One conversation's portable transcript, or null when it is not this user's. */
+  conversation(
+    userHash: string,
+    conversationId: string,
+    maxChars = RECENT_CHARS,
+  ): RecentConversation | null {
+    const meta = this.db
+      .query("SELECT updated_at, archived_turns, document_path FROM conversation WHERE id = ? AND user_hash = ?")
+      .get(conversationId, userHash) as
+      | { updated_at: number; archived_turns: number; document_path: string | null }
+      | null;
+    if (!meta) return null;
+    const rows = this.db
+      .query("SELECT role, message FROM chat_log WHERE conversation_id = ? ORDER BY id DESC")
+      .all(conversationId) as { role: string; message: string }[];
+    const messages: RecentConversationMessage[] = [];
+    let chars = 0;
+    let truncated = false;
+    for (const entry of rows) {
+      const text = conversationText(JSON.parse(entry.message) as Message);
+      if (!text) continue;
+      if (chars + text.length > maxChars) {
+        truncated = true;
+        break;
+      }
+      chars += text.length;
+      messages.unshift({ role: entry.role as RecentConversationMessage["role"], text });
+    }
+    const archived = meta.archived_turns > 0 && meta.document_path !== null;
+    return {
+      conversation_id: conversationId,
+      updated_at: meta.updated_at,
+      messages,
+      truncated: truncated || archived,
+      ...(archived ? { document_path: meta.document_path! } : {}),
+    };
   }
 
   /** Messages surrounding one search hit, ordered by turn timestamp then insertion order. */
