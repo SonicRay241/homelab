@@ -27,7 +27,7 @@ import {
 } from "./src/openai.ts";
 import { RequestError, runResponse } from "./src/runner.ts";
 import { SessionStore, sessionFile } from "./src/sessions.ts";
-import { loadAgentMcp, UserMcpRegistry, type McpAgentConnection } from "./src/mcp.ts";
+import { McpRegistry } from "./src/mcp.ts";
 import { createTelemetry, type RequestTelemetry } from "./src/telemetry.ts";
 import { parseTraceMode, type TraceMode } from "./src/trace.ts";
 
@@ -35,12 +35,7 @@ const baseConfig = loadConfig();
 const telemetry = createTelemetry(baseConfig.otel);
 const agents = discoverAgents(baseConfig);
 const agentIds = agents.map((agent) => agent.id);
-const mcpConnections = new Map<string, McpAgentConnection>();
-const userMcpRegistries = new Map<string, UserMcpRegistry>();
-for (const agent of agents) {
-  mcpConnections.set(agent.id, await loadAgentMcp(agent.dir));
-  userMcpRegistries.set(agent.id, new UserMcpRegistry(agent.dir));
-}
+const mcpRegistries = new Map<string, McpRegistry>(agents.map((agent) => [agent.id, new McpRegistry()]));
 const sessionStores = new Map(agents.map((agent) => [agent.id, new SessionStore(sessionFile(agent.config))]));
 const handoffStore = new HandoffStore(handoffFile(baseConfig));
 const infisical = createInfisicalClient(baseConfig.infisical);
@@ -164,7 +159,6 @@ function streamResponse(
   userId: string,
   userHash: string,
   knownUsers: string[],
-  mcpTools: McpAgentConnection["tools"],
   requestTelemetry: RequestTelemetry,
   trace: TraceMode,
   body: Record<string, unknown>,
@@ -184,8 +178,7 @@ function streamResponse(
         handoffStore,
         agentIds: allowedAgentIds,
         knownUsers,
-        mcpTools,
-        userMcpRegistry: userMcpRegistries.get(agent.id),
+        mcpRegistry: mcpRegistries.get(agent.id),
         telemetry: requestTelemetry,
         body,
         trace,
@@ -203,7 +196,6 @@ function streamChatCompletion(
   userId: string,
   userHash: string,
   knownUsers: string[],
-  mcpTools: McpAgentConnection["tools"],
   requestTelemetry: RequestTelemetry,
   trace: TraceMode,
   body: Record<string, unknown>,
@@ -224,8 +216,7 @@ function streamChatCompletion(
         handoffStore,
         agentIds: allowedAgentIds,
         knownUsers,
-        mcpTools,
-        userMcpRegistry: userMcpRegistries.get(agent.id),
+        mcpRegistry: mcpRegistries.get(agent.id),
         telemetry: requestTelemetry,
         body,
         trace,
@@ -532,7 +523,6 @@ async function handleRequest(request: Request, url: URL, requestTelemetry: Reque
       request.headers.get(OWUI_CHAT_ID_HEADER) ??
       (isRecord(parsed.metadata) && typeof parsed.metadata.chat_id === "string" ? parsed.metadata.chat_id : "");
     if (owuiPath && isTemporaryChat(owuiChatId)) body.store = false;
-    const mcpTools = mcpConnections.get(agent.id)?.tools ?? [];
 
     if (body.stream === true) {
       if (chat) {
@@ -545,7 +535,6 @@ async function handleRequest(request: Request, url: URL, requestTelemetry: Reque
           userId,
           userHash,
           registry.userIds().filter((id) => isUserAllowed(agent.config, id)),
-          mcpTools,
           requestTelemetry,
           trace,
           body,
@@ -561,7 +550,6 @@ async function handleRequest(request: Request, url: URL, requestTelemetry: Reque
         userId,
         userHash,
         registry.userIds().filter((id) => isUserAllowed(agent.config, id)),
-        mcpTools,
         requestTelemetry,
         trace,
         body,
@@ -579,8 +567,7 @@ async function handleRequest(request: Request, url: URL, requestTelemetry: Reque
         handoffStore,
         agentIds: allowedAgentIds,
         knownUsers: registry.userIds().filter((id) => isUserAllowed(agent.config, id)),
-        mcpTools,
-        userMcpRegistry: userMcpRegistries.get(agent.id),
+        mcpRegistry: mcpRegistries.get(agent.id),
         telemetry: requestTelemetry,
         body,
         trace,
@@ -610,7 +597,6 @@ async function handleRequest(request: Request, url: URL, requestTelemetry: Reque
 
 console.log(
   `pi-assistant listening on http://${server.hostname}:${server.port} agents=${agents.map((agent) => agent.id).join(",")} ` +
-    `mcpTools=${[...mcpConnections.values()].reduce((sum, mcp) => sum + mcp.tools.length, 0)} ` +
     `auth=${registry.ready ? "ready" : "pending"} users=${registry.size} refresh=${baseConfig.refreshMs}ms`,
 );
 console.log(
@@ -627,8 +613,7 @@ async function shutdown(signal: string): Promise<void> {
   for (const store of sessionStores.values()) store.close();
   handoffStore.close();
   server.stop();
-  await Promise.allSettled([...mcpConnections.values()].map((mcp) => mcp.close()));
-  await Promise.allSettled([...userMcpRegistries.values()].map((registry) => registry.close()));
+  await Promise.allSettled([...mcpRegistries.values()].map((registry) => registry.close()));
   await telemetry.shutdown();
   process.exit(0);
 }

@@ -9,7 +9,10 @@ import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
+import { auth, UnauthorizedError } from "@modelcontextprotocol/sdk/client/auth.js";
 import { isRecord } from "./guards.ts";
+import { McpOAuth, McpOAuthProvider, oauthStateFile } from "./mcp-oauth.ts";
+import { expandConfigValue } from "./secrets.ts";
 import { MCP_TOOL_PREFIX } from "./tools.ts";
 
 export const MCP_CONFIG_FILES = ["mcp.json", ".mcp.json"] as const;
@@ -41,16 +44,6 @@ export interface McpConfig {
   enabled: Set<string>;
 }
 
-export interface McpAgentConnection {
-  tools: AgentTool[];
-  servers: string[];
-  close: () => Promise<void>;
-}
-
-function emptyConnection(): McpAgentConnection {
-  return { tools: [], servers: [], close: async () => {} };
-}
-
 export function mcpConfigFile(agentDir: string): string | undefined {
   for (const name of MCP_CONFIG_FILES) {
     const file = join(agentDir, name);
@@ -63,29 +56,24 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/** Expands ${VAR} from the assistant process environment, matching OMP's MCP config. */
-function expandEnv(value: string): string {
-  return value.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (_match, name: string) => process.env[name] ?? "");
-}
-
-function stringValue(value: unknown, key: string, file: string): string {
+function stringValue(value: unknown, key: string, file: string, agentDir: string): string {
   if (typeof value !== "string" || !value) throw new Error(`${file}: ${key} must be a non-empty string`);
-  return expandEnv(value);
+  return expandConfigValue(value, agentDir);
 }
 
-function stringArray(value: unknown, key: string, file: string): string[] {
+function stringArray(value: unknown, key: string, file: string, agentDir: string): string[] {
   if (!Array.isArray(value) || value.some((entry) => typeof entry !== "string")) {
     throw new Error(`${file}: ${key} must be an array of strings`);
   }
-  return value.map((entry) => expandEnv(entry));
+  return value.map((entry) => expandConfigValue(entry, agentDir));
 }
 
-function stringMap(value: unknown, key: string, file: string): Record<string, string> {
+function stringMap(value: unknown, key: string, file: string, agentDir: string): Record<string, string> {
   if (!isRecord(value)) throw new Error(`${file}: ${key} must be an object of strings`);
   const map: Record<string, string> = {};
   for (const [name, entry] of Object.entries(value)) {
     if (typeof entry !== "string") throw new Error(`${file}: ${key}.${name} must be a string`);
-    map[name] = expandEnv(entry);
+    map[name] = expandConfigValue(entry, agentDir);
   }
   return map;
 }
@@ -115,20 +103,20 @@ function serverConfig(name: string, raw: unknown, file: string, agentDir: string
   }
 
   if (type === "stdio") {
-    const command = stringValue(raw.command, `mcpServers.${name}.command`, file);
-    const args = raw.args === undefined ? [] : stringArray(raw.args, `mcpServers.${name}.args`, file);
-    const env = raw.env === undefined ? undefined : stringMap(raw.env, `mcpServers.${name}.env`, file);
+    const command = stringValue(raw.command, `mcpServers.${name}.command`, file, agentDir);
+    const args = raw.args === undefined ? [] : stringArray(raw.args, `mcpServers.${name}.args`, file, agentDir);
+    const env = raw.env === undefined ? undefined : stringMap(raw.env, `mcpServers.${name}.env`, file, agentDir);
     let cwd: string | undefined;
     if (raw.cwd !== undefined) {
-      const expanded = stringValue(raw.cwd, `mcpServers.${name}.cwd`, file);
+      const expanded = stringValue(raw.cwd, `mcpServers.${name}.cwd`, file, agentDir);
       cwd = isAbsolute(expanded) ? expanded : resolve(agentDir, expanded);
     }
     return { name, type, enabled, timeout, command, args, env, cwd };
   }
 
-  const url = stringValue(raw.url, `mcpServers.${name}.url`, file);
+  const url = stringValue(raw.url, `mcpServers.${name}.url`, file, agentDir);
   const headers =
-    raw.headers === undefined ? undefined : stringMap(raw.headers, `mcpServers.${name}.headers`, file);
+    raw.headers === undefined ? undefined : stringMap(raw.headers, `mcpServers.${name}.headers`, file, agentDir);
   return { name, type, enabled, timeout, url, headers };
 }
 
@@ -161,7 +149,7 @@ function requestTimeout(server: McpServerConfig): number {
   return server.timeout > 0 ? server.timeout : NO_TIMEOUT;
 }
 
-function transportFor(server: McpServerConfig): Transport {
+function transportFor(server: McpServerConfig, oauth: McpOAuth): Transport {
   if (server.type === "stdio") {
     return new StdioClientTransport({
       command: server.command ?? "",
@@ -176,10 +164,16 @@ function transportFor(server: McpServerConfig): Transport {
   const url = new URL(server.url);
   const headers = server.headers;
   if (server.type === "http") {
-    return new StreamableHTTPClientTransport(url, headers ? { requestInit: { headers } } : undefined);
+    return new StreamableHTTPClientTransport(url, {
+      ...(headers ? { requestInit: { headers } } : {}),
+      authProvider: oauth.provider,
+      fetch: oauth.fetch,
+    });
   }
 
   return new SSEClientTransport(url, {
+    authProvider: oauth.provider,
+    fetch: oauth.fetch,
     requestInit: headers ? { headers } : undefined,
     eventSourceInit: headers
       ? {
@@ -195,8 +189,8 @@ function transportFor(server: McpServerConfig): Transport {
   });
 }
 
-async function connect(server: McpServerConfig): Promise<Client> {
-  const transport = transportFor(server);
+async function connect(server: McpServerConfig, oauth: McpOAuth): Promise<Client> {
+  const transport = transportFor(server, oauth);
   const client = new Client({ name: "pi-assistant", version: "1.0.0" }, { capabilities: {} });
   try {
     await client.connect(transport, { timeout: requestTimeout(server) });
@@ -345,16 +339,14 @@ function mapResult(result: unknown): MappedResult {
   };
 }
 
-function createTool(
-  client: Client,
-  server: McpServerConfig,
-  tool: McpTool,
-  name: string,
-): AgentTool {
+function createTool(registry: McpRegistry, entry: ServerEntry, tool: McpTool, name: string): AgentTool {
+  const server = entry.config;
   const schema = isRecord(tool.inputSchema) && tool.inputSchema.type === "object"
     ? tool.inputSchema
     : { type: "object", properties: {}, additionalProperties: false };
-  const description = tool.description?.trim() || `MCP tool ${tool.name} from ${server.name}`;
+  const own = tool.description?.trim() || `MCP tool ${tool.name} from ${server.name}`;
+  // The public name is reshaped; keep the server's own names visible to the model.
+  const description = `${own}\n\nMCP server "${server.name}", tool "${tool.name}".`;
   const label = tool.annotations?.title?.trim() || tool.name;
 
   return {
@@ -365,11 +357,7 @@ function createTool(
     execute: async (_toolCallId, params, signal) => {
       const args = isRecord(params) ? params : {};
       try {
-        const result = await client.callTool(
-          { name: tool.name, arguments: args },
-          undefined,
-          { signal, timeout: requestTimeout(server) },
-        );
+        const result = await registry.callTool(entry, tool.name, args, signal);
         const mapped = mapResult(result);
         if (mapped.isError) {
           throw new Error(mapped.text || `MCP tool ${server.name}/${tool.name} returned an error`);
@@ -387,232 +375,212 @@ function createTool(
   };
 }
 
-/**
- * Loads the MCP config in one directory (`mcp.json` or `.mcp.json`) and connects enabled servers.
- * Connection failures are logged and skipped; the agent still starts.
- */
-export async function loadMcpFromDir(dir: string): Promise<McpAgentConnection> {
-  const file = mcpConfigFile(dir);
-  if (!file) return emptyConnection();
+/** One connected server plus what the registry needs to retry and report on it. */
+interface ServerEntry {
+  config: McpServerConfig;
+  /** Absent while a server needs a login or failed to connect. */
+  client?: Client;
+  oauth: McpOAuth;
+  tools: AgentTool[];
+  lastError?: string;
+}
 
-  let config: McpConfig;
-  try {
-    config = parseMcpConfig(JSON.parse(readFileSync(file, "utf8")), file, dir);
-  } catch (error) {
-    console.error(`[mcp] ${file}: ${errorMessage(error)}`);
-    return emptyConnection();
+interface DirState {
+  signature: string;
+  entries: ServerEntry[];
+  loading?: Promise<void>;
+}
+
+function sleep(ms: number): Promise<void> {
+  const { promise, resolve } = Promise.withResolvers<void>();
+  setTimeout(resolve, ms);
+  return promise;
+}
+
+/**
+ * Owns MCP connections for one config directory (`mcp.json` / `.mcp.json` or a user's
+ * `mcp/mcp.json`). Re-reads the file on every call and reconnects only when its contents
+ * changed, so editing config takes effect on the next turn without restarting the assistant.
+ */
+export class McpRegistry {
+  private readonly dirs = new Map<string, DirState>();
+
+  private state(dir: string): DirState {
+    let state = this.dirs.get(dir);
+    if (!state) {
+      state = { signature: "", entries: [] };
+      this.dirs.set(dir, state);
+    }
+    return state;
   }
 
-  const clients: Client[] = [];
-  const tools: AgentTool[] = [];
-  const servers: string[] = [];
-  const used = new Set<string>();
-  const agent = dir.split(/[\\/]/).pop() || dir;
+  async toolsFor(dir: string): Promise<AgentTool[]> {
+    const file = mcpConfigFile(dir);
+    const signature = file && existsSync(file) ? readFileSync(file, "utf8") : "";
+    const state = this.state(dir);
+    if (state.signature === signature && !state.loading) return state.entries.flatMap((entry) => entry.tools);
+    if (state.loading) {
+      await state.loading;
+      return this.toolsFor(dir);
+    }
+    const load = this.load(dir, file, signature).finally(() => {
+      state.loading = undefined;
+    });
+    state.loading = load;
+    await load;
+    return this.toolsFor(dir);
+  }
 
-  for (const server of config.servers) {
-    if (!isEnabled(config, server)) continue;
-    let client: Client | undefined;
+  private async load(dir: string, file: string | undefined, signature: string): Promise<void> {
+    const state = this.state(dir);
+    await this.closeDir(dir);
+    state.signature = signature;
+    if (!file || !signature) return;
+
+    let config: McpConfig;
     try {
-      client = await connect(server);
-      const listed = await listTools(client, server.timeout);
-      if (!listed.length) {
-        console.log(`[mcp] agent=${agent} server=${server.name} tools=0 (closed)`);
-        await client.close().catch(() => {});
-        continue;
-      }
-      for (const tool of listed) {
-        tools.push(createTool(client, server, tool, mcpToolName(server.name, tool.name, used)));
-      }
-      clients.push(client);
-      servers.push(server.name);
-      console.log(`[mcp] agent=${agent} server=${server.name} tools=${listed.length}`);
+      config = parseMcpConfig(JSON.parse(signature), file, dir);
     } catch (error) {
-      await client?.close().catch(() => {});
-      console.error(`[mcp] agent=${agent} server=${server.name}: ${errorMessage(error)}`);
+      console.error(`[mcp] ${file}: ${errorMessage(error)}`);
+      return;
+    }
+
+    const used = new Set<string>();
+    const label = dir.split(/[\\/]/).pop() || dir;
+    for (const server of config.servers) {
+      if (!isEnabled(config, server)) continue;
+      const entry = await this.connectServer(dir, server, used);
+      if (!entry) continue;
+      state.entries.push(entry);
+      console.log(`[mcp] dir=${label} server=${server.name} tools=${entry.tools.length}`);
     }
   }
 
-  return {
-    tools,
-    servers,
-    close: async () => {
-      await Promise.allSettled(clients.map((client) => client.close()));
-    },
-  };
+  /** Connects one server. Failures are logged and recorded on the status list, never thrown. */
+  private async connectServer(
+    dir: string,
+    server: McpServerConfig,
+    used: Set<string>,
+  ): Promise<ServerEntry | undefined> {
+    const provider = new McpOAuthProvider(oauthStateFile(dir, server.name));
+    const oauth = new McpOAuth(provider, server.url ?? "");
+    let client: Client | undefined;
+    try {
+      await oauth.ensureFresh();
+      client = await connect(server, oauth);
+      const listed = await listTools(client, server.timeout);
+      if (!listed.length) {
+        console.log(`[mcp] dir=${dir} server=${server.name} tools=0 (closed)`);
+        await client.close().catch(() => {});
+        return undefined;
+      }
+      const entry: ServerEntry = { config: server, client, oauth, tools: [] };
+      for (const tool of listed) {
+        entry.tools.push(createTool(this, entry, tool, mcpToolName(server.name, tool.name, used)));
+      }
+      return entry;
+    } catch (error) {
+      await client?.close().catch(() => {});
+      const message = errorMessage(error);
+      const hint = error instanceof UnauthorizedError ? " (needs mcp_login)" : "";
+      provider.recordError(`${message}${hint}`);
+      console.error(`[mcp] dir=${dir} server=${server.name}: ${message}${hint}`);
+      return { config: server, oauth, tools: [], lastError: `${message}${hint}` };
+    }
+  }
+
+  /** Calls a tool, reconnecting the server once if the call fails on a dropped connection. */
+  async callTool(entry: ServerEntry, toolName: string, args: Record<string, unknown>, signal?: AbortSignal) {
+    const call = async () => {
+      if (!entry.client) throw new Error(entry.lastError ?? "not connected");
+      return entry.client.callTool({ name: toolName, arguments: args }, undefined, {
+        signal,
+        timeout: requestTimeout(entry.config),
+      });
+    };
+    try {
+      return await call();
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      const reconnected = await this.reconnect(entry);
+      if (!reconnected) throw error;
+      return await call();
+    }
+  }
+
+  /** Reconnects the server behind an entry, with one retry after a short backoff. */
+  private async reconnect(entry: ServerEntry): Promise<boolean> {
+    await entry.client?.close().catch(() => {});
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (attempt > 0) await sleep(500 * 2 ** (attempt - 1));
+      try {
+        await entry.oauth.ensureFresh();
+        entry.client = await connect(entry.config, entry.oauth);
+        entry.lastError = undefined;
+        return true;
+      } catch (error) {
+        entry.lastError = errorMessage(error);
+      }
+    }
+    return false;
+  }
+
+  isConnected(dir: string, serverName: string): boolean {
+    return Boolean(this.dirs.get(dir)?.entries.find((entry) => entry.config.name === serverName)?.client);
+  }
+
+  toolNames(dir: string, serverName: string): string[] {
+    const entry = this.dirs.get(dir)?.entries.find((item) => item.config.name === serverName);
+    return entry ? entry.tools.map((tool) => tool.name) : [];
+  }
+
+  lastError(dir: string, serverName: string): string | undefined {
+    return this.dirs.get(dir)?.entries.find((item) => item.config.name === serverName)?.lastError;
+  }
+
+  /** Drops cached state for one directory so the next `toolsFor` re-reads and reconnects. */
+  async reload(dir: string): Promise<void> {
+    await this.closeDir(dir);
+    this.dirs.delete(dir);
+  }
+
+  private async closeDir(dir: string): Promise<void> {
+    const state = this.dirs.get(dir);
+    if (!state) return;
+    const entries = state.entries.splice(0);
+    await Promise.allSettled(entries.map((entry) => entry.client?.close()));
+  }
+
+  async close(): Promise<void> {
+    await Promise.allSettled([...this.dirs.keys()].map((dir) => this.closeDir(dir)));
+    this.dirs.clear();
+  }
 }
-
-/** Loads the agent-wide MCP servers from `<agentDir>/mcp.json`. */
-export function loadAgentMcp(agentDir: string): Promise<McpAgentConnection> {
-  return loadMcpFromDir(agentDir);
-}
-
-const McpListParams = Type.Object({});
-
-const McpAddParams = Type.Object({
-  name: Type.String({ description: "Server name; tools become mcp__<name>_<tool>" }),
-  type: Type.Optional(Type.Union([Type.Literal("stdio"), Type.Literal("http"), Type.Literal("sse")])),
-  command: Type.Optional(Type.String({ description: "stdio command, e.g. npx" })),
-  args: Type.Optional(Type.Array(Type.String(), { description: "stdio arguments" })),
-  env: Type.Optional(Type.Record(Type.String(), Type.String(), { description: "stdio environment variables" })),
-  cwd: Type.Optional(Type.String({ description: "stdio working directory (relative to the user MCP dir)" })),
-  url: Type.Optional(Type.String({ description: "http/sse URL" })),
-  headers: Type.Optional(Type.Record(Type.String(), Type.String(), { description: "http/sse request headers" })),
-  timeout: Type.Optional(Type.Number({ description: "Request timeout in ms (default 30000; 0 disables)" })),
-  enabled: Type.Optional(Type.Boolean()),
-});
-
-const McpRemoveParams = Type.Object({
-  name: Type.String({ description: "Server name to remove" }),
-});
 
 function mcpText(value: unknown) {
   return { content: [{ type: "text" as const, text: JSON.stringify(value) }], details: {} };
 }
 
-/** Lists, adds, and removes servers in this user's own MCP config. */
-export function mcpListTool(agentDir: string, userId: string): AgentTool<typeof McpListParams> {
-  return {
-    name: "mcp_list",
-    label: "MCP List",
-    description: "List this user's MCP servers. Changes take effect in new conversations.",
-    parameters: McpListParams,
-    execute: async () => {
-      const config = readUserMcpConfig(agentDir, userId);
-      return mcpText({
-        servers: config.servers.map((server) => ({
-          name: server.name,
-          type: server.type,
-          enabled: isEnabled(config, server),
-        })),
-        disabledServers: [...config.disabled],
-        enabledServers: [...config.enabled],
-      });
-    },
-  };
+/** Where a set of MCP servers lives: agent-wide `<agentDir>/mcp.json` or a user's own dir. */
+export interface McpScope {
+  /** Directory holding the config file (`mcp.json` / `.mcp.json`). */
+  dir: string;
+  /** Directory the loader uses for relative paths — the same as `dir`. */
+  registry: McpRegistry;
 }
 
-export function mcpAddTool(agentDir: string, userId: string): AgentTool<typeof McpAddParams> {
-  return {
-    name: "mcp_add",
-    label: "MCP Add",
-    description:
-      "Add or replace a server in this user's MCP config (stdio, http, or sse). " +
-      "New tools become available in new conversations; restart is not needed.",
-    parameters: McpAddParams,
-    execute: async (_id, params) => {
-      const config = readUserMcpConfig(agentDir, userId);
-      const entry: Record<string, unknown> = {};
-      if (params.type !== undefined) entry.type = params.type;
-      if (params.command !== undefined) entry.command = params.command;
-      if (params.args !== undefined) entry.args = params.args;
-      if (params.env !== undefined) entry.env = params.env;
-      if (params.cwd !== undefined) entry.cwd = params.cwd;
-      if (params.url !== undefined) entry.url = params.url;
-      if (params.headers !== undefined) entry.headers = params.headers;
-      if (params.timeout !== undefined) entry.timeout = params.timeout;
-      if (params.enabled !== undefined) entry.enabled = params.enabled;
-      const name = params.name.trim();
-      // Validate through the same parser the loader uses so bad configs fail here, not at connect.
-      const parsed = parseMcpConfig({ mcpServers: { [name]: entry } }, "user mcp.json", userMcpDir(agentDir, userId));
-      const server = parsed.servers[0]!;
-      const next: McpConfig = {
-        servers: [...config.servers.filter((existing) => existing.name !== name), server],
-        disabled: config.disabled,
-        enabled: config.enabled,
-      };
-      writeUserMcpConfig(agentDir, userId, next);
-      return mcpText({ success: true, server: { name: server.name, type: server.type } });
-    },
-  };
+function readConfig(dir: string): McpConfig {
+  const file = mcpConfigFile(dir);
+  if (!file) return { servers: [], disabled: new Set(), enabled: new Set() };
+  return parseMcpConfig(JSON.parse(readFileSync(file, "utf8")), file, dir);
 }
 
-export function mcpRemoveTool(agentDir: string, userId: string): AgentTool<typeof McpRemoveParams> {
-  return {
-    name: "mcp_remove",
-    label: "MCP Remove",
-    description: "Remove a server from this user's MCP config. Takes effect in new conversations.",
-    parameters: McpRemoveParams,
-    execute: async (_id, params) => {
-      const config = readUserMcpConfig(agentDir, userId);
-      const name = params.name.trim();
-      const servers = config.servers.filter((server) => server.name !== name);
-      const removed = servers.length !== config.servers.length;
-      const disabled = new Set([...config.disabled].filter((entry) => entry !== name));
-      const enabled = new Set([...config.enabled].filter((entry) => entry !== name));
-      if (removed || disabled.size !== config.disabled.size || enabled.size !== config.enabled.size) {
-        writeUserMcpConfig(agentDir, userId, { servers, disabled, enabled });
-      }
-      return mcpText({ success: removed, name });
-    },
-  };
+function configFileName(dir: string): string {
+  return mcpConfigFile(dir) ?? join(dir, "mcp.json");
 }
 
-interface UserMcpEntry {
-  signature: string;
-  connection: McpAgentConnection;
-}
-
-/**
- * Per-user MCP tools for one agent. Re-reads the user's `mcp.json` on every request
- * (cheap signature check) and reconnects only when the file changed, so servers added
- * or removed with the mcp_* tools show up in the next conversation turn.
- */
-export class UserMcpRegistry {
-  private readonly entries = new Map<string, UserMcpEntry>();
-  private readonly pending = new Map<string, Promise<AgentTool[]>>();
-
-  constructor(private readonly agentDir: string) {}
-
-  async toolsFor(userId: string): Promise<AgentTool[]> {
-    const file = userMcpConfigFile(this.agentDir, userId);
-    const signature = existsSync(file) ? readFileSync(file, "utf8") : "";
-    const entry = this.entries.get(userId);
-    if (entry && entry.signature === signature) return entry.connection.tools;
-    const inflight = this.pending.get(userId);
-    if (inflight) return inflight;
-    const load = (async () => {
-      const previous = this.entries.get(userId);
-      this.entries.delete(userId);
-      if (previous) await previous.connection.close();
-      if (!signature) return [];
-      const connection = await loadMcpFromDir(userMcpDir(this.agentDir, userId));
-      this.entries.set(userId, { signature, connection });
-      return connection.tools;
-    })();
-    this.pending.set(userId, load);
-    try {
-      return await load;
-    } finally {
-      this.pending.delete(userId);
-    }
-  }
-
-  async close(): Promise<void> {
-    const entries = [...this.entries.values()];
-    this.entries.clear();
-    await Promise.allSettled(entries.map((entry) => entry.connection.close()));
-  }
-}
-
-/** Per-user MCP config lives beside that user's memory and skills. */
-export function userMcpDir(agentDir: string, userId: string): string {
-  return join(agentDir, "users", userId, "mcp");
-}
-
-export function userMcpConfigFile(agentDir: string, userId: string): string {
-  return join(userMcpDir(agentDir, userId), "mcp.json");
-}
-
-/** Reads one user's MCP config, validating it without connecting. */
-export function readUserMcpConfig(agentDir: string, userId: string): McpConfig {
-  const file = userMcpConfigFile(agentDir, userId);
-  if (!existsSync(file)) return { servers: [], disabled: new Set(), enabled: new Set() };
-  return parseMcpConfig(JSON.parse(readFileSync(file, "utf8")), file, userMcpDir(agentDir, userId));
-}
-
-/** Writes one user's MCP config back to disk, creating the directory when needed. */
-export function writeUserMcpConfig(agentDir: string, userId: string, config: McpConfig): void {
-  const dir = userMcpDir(agentDir, userId);
+/** Writes a scope's config back to disk, creating the directory when needed. */
+export function writeMcpConfig(dir: string, config: McpConfig): void {
   mkdirSync(dir, { recursive: true });
   const servers: Record<string, unknown> = {};
   for (const server of config.servers) {
@@ -628,5 +596,253 @@ export function writeUserMcpConfig(agentDir: string, userId: string, config: Mcp
   const payload: Record<string, unknown> = { mcpServers: servers };
   if (config.disabled.size) payload.disabledServers = [...config.disabled];
   if (config.enabled.size) payload.enabledServers = [...config.enabled];
-  writeFileSync(userMcpConfigFile(agentDir, userId), `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+  writeFileSync(configFileName(dir), `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+}
+
+const McpListParams = Type.Object({});
+
+const McpAddParams = Type.Object({
+  name: Type.String({ description: "Server name; tools become mcp__<name>_<tool>" }),
+  type: Type.Optional(Type.Union([Type.Literal("stdio"), Type.Literal("http"), Type.Literal("sse")])),
+  command: Type.Optional(Type.String({ description: "stdio command, e.g. npx" })),
+  args: Type.Optional(Type.Array(Type.String(), { description: "stdio arguments" })),
+  env: Type.Optional(Type.Record(Type.String(), Type.String(), { description: "stdio environment variables" })),
+  cwd: Type.Optional(Type.String({ description: "stdio working directory (relative to the config dir)" })),
+  url: Type.Optional(Type.String({ description: "http/sse URL" })),
+  headers: Type.Optional(Type.Record(Type.String(), Type.String(), { description: "http/sse request headers" })),
+  timeout: Type.Optional(Type.Number({ description: "Request timeout in ms (default 30000; 0 disables)" })),
+  enabled: Type.Optional(Type.Boolean()),
+});
+
+const McpRemoveParams = Type.Object({
+  name: Type.String({ description: "Server name to remove" }),
+});
+
+const McpLoginParams = Type.Object({
+  name: Type.String({ description: "Server name to authenticate" }),
+  callback_url: Type.Optional(
+    Type.String({ description: "The full callback URL from the browser's address bar after approving access" }),
+  ),
+});
+
+const McpStatusParams = Type.Object({});
+
+function serverSummary(config: McpConfig, server: McpServerConfig) {
+  return { name: server.name, type: server.type, enabled: isEnabled(config, server) };
+}
+
+/**
+ * List/add/remove tools for one scope. The agent-wide scope passes the agent directory,
+ * the per-user scope passes the user's own MCP directory. `afterChange` closes stale
+ * connections; the registry re-reads the file on the next turn anyway.
+ */
+export function mcpConfigTools(scope: McpScope, afterChange?: () => Promise<void>) {
+  const { dir } = scope;
+  const reload = async () => {
+    await scope.registry.reload(dir);
+    await afterChange?.();
+  };
+
+  const list: AgentTool<typeof McpListParams> = {
+    name: "mcp_list",
+    label: "MCP List",
+    description: "List the MCP servers in this config. Changes take effect on the next turn.",
+    parameters: McpListParams,
+    execute: async () => {
+      const config = readConfig(dir);
+      return mcpText({
+        servers: config.servers.map((server) => serverSummary(config, server)),
+        disabledServers: [...config.disabled],
+        enabledServers: [...config.enabled],
+      });
+    },
+  };
+
+  const add: AgentTool<typeof McpAddParams> = {
+    name: "mcp_add",
+    label: "MCP Add",
+    description:
+      "Add or replace an MCP server (stdio, http, or sse). It connects on the next turn; no restart needed. " +
+      "Credentials can reference ${secret:NAME} (agent secrets) or ${VAR} (environment).",
+    parameters: McpAddParams,
+    execute: async (_id, params) => {
+      const config = readConfig(dir);
+      const entry: Record<string, unknown> = {};
+      for (const key of ["type", "command", "args", "env", "cwd", "url", "headers", "timeout", "enabled"] as const) {
+        if (params[key] !== undefined) entry[key] = params[key];
+      }
+      const name = params.name.trim();
+      // Validate through the same parser the loader uses so bad configs fail here, not at connect.
+      const parsed = parseMcpConfig({ mcpServers: { [name]: entry } }, "mcp.json", dir);
+      const server = parsed.servers[0]!;
+      writeMcpConfig(dir, {
+        servers: [...config.servers.filter((existing) => existing.name !== name), server],
+        disabled: config.disabled,
+        enabled: config.enabled,
+      });
+      await reload();
+      return mcpText({ success: true, server: { name: server.name, type: server.type } });
+    },
+  };
+
+  const remove: AgentTool<typeof McpRemoveParams> = {
+    name: "mcp_remove",
+    label: "MCP Remove",
+    description: "Remove an MCP server from this config. Takes effect on the next turn.",
+    parameters: McpRemoveParams,
+    execute: async (_id, params) => {
+      const config = readConfig(dir);
+      const name = params.name.trim();
+      const servers = config.servers.filter((server) => server.name !== name);
+      const removed = servers.length !== config.servers.length;
+      const disabled = new Set([...config.disabled].filter((entry) => entry !== name));
+      const enabled = new Set([...config.enabled].filter((entry) => entry !== name));
+      const changed = removed || disabled.size !== config.disabled.size || enabled.size !== config.enabled.size;
+      if (changed) {
+        writeMcpConfig(dir, { servers, disabled, enabled });
+        await reload();
+      }
+      return mcpText({ success: removed, name });
+    },
+  };
+
+  return { list, add, remove };
+}
+
+/** Diagnostic snapshot: every server in the scope, its tools, last error, and token expiry. */
+export function mcpStatusTool(scope: McpScope): AgentTool<typeof McpStatusParams> {
+  return {
+    name: "mcp_status",
+    label: "MCP Status",
+    description:
+      "Show this config's MCP servers: connected tools, last error, OAuth token expiry, and whether a login is pending.",
+    parameters: McpStatusParams,
+    execute: async () => {
+      const config = readConfig(scope.dir);
+      const servers = [];
+      for (const server of config.servers) {
+        const provider = new McpOAuthProvider(oauthStateFile(scope.dir, server.name));
+        const connected = scope.registry.isConnected(scope.dir, server.name);
+        servers.push({
+          name: server.name,
+          type: server.type,
+          enabled: isEnabled(config, server),
+          connected,
+          tools: scope.registry.toolNames(scope.dir, server.name),
+          lastError: provider.lastError ?? scope.registry.lastError(scope.dir, server.name) ?? null,
+          tokenExpiresAt: provider.expiresAt ? new Date(provider.expiresAt).toISOString() : null,
+          hasRefreshToken: provider.hasRefreshToken,
+          loginPending: Boolean(provider.pendingAuthorizationUrl),
+        });
+      }
+      return mcpText({ servers });
+    },
+  };
+}
+
+/**
+ * Drives the OAuth login for one server: first call returns the authorization URL,
+ * the follow-up call accepts the callback URL the user pasted back.
+ */
+export function mcpLoginTool(scope: McpScope): AgentTool<typeof McpLoginParams> {
+  return {
+    name: "mcp_login",
+    label: "MCP Login",
+    description:
+      "Authenticate this scope's HTTP/SSE MCP server with OAuth. Call with just the name to get an authorization URL; " +
+      "then open it, approve, and call again with the full callback URL from the address bar.",
+    parameters: McpLoginParams,
+    execute: async (_id, params) => {
+      const config = readConfig(scope.dir);
+      const name = params.name.trim();
+      const server = config.servers.find((entry) => entry.name === name);
+      if (!server) return mcpText({ success: false, error: `no such MCP server: ${name}` });
+      if (server.type === "stdio" || !server.url) {
+        return mcpText({ success: false, error: `server ${name} is not an HTTP/SSE server` });
+      }
+      const provider = new McpOAuthProvider(oauthStateFile(scope.dir, server.name));
+      const oauth = new McpOAuth(provider, server.url);
+
+      if (params.callback_url) {
+        try {
+          await oauth.finish(params.callback_url);
+        } catch (error) {
+          provider.recordError(errorMessage(error));
+          return mcpText({ success: false, error: errorMessage(error) });
+        }
+        await scope.registry.reload(scope.dir);
+        const tools = await scope.registry.toolsFor(scope.dir);
+        const connected = scope.registry.isConnected(scope.dir, server.name);
+        return mcpText({
+          success: connected,
+          server: name,
+          connected,
+          tools: tools.length,
+          error: connected ? undefined : (scope.registry.lastError(scope.dir, server.name) ?? "connection failed"),
+        });
+      }
+
+      try {
+        // Runs discovery + dynamic client registration; redirectToAuthorization stores the URL.
+        await auth(provider, { serverUrl: server.url });
+      } catch (error) {
+        provider.recordError(errorMessage(error));
+        return mcpText({ success: false, error: errorMessage(error) });
+      }
+      const url = provider.pendingAuthorizationUrl;
+      if (!url) {
+        return mcpText({ success: true, server: name, alreadyAuthorized: true });
+      }
+      return mcpText({
+        success: true,
+        server: name,
+        authorizationUrl: url,
+        next: "Open the URL, approve, then call mcp_login again with the full callback URL from the address bar.",
+      });
+    },
+  };
+}
+
+/**
+ * Back-compat shape for callers that only need the loaded tools and a close handle.
+ */
+export interface McpAgentConnection {
+  tools: AgentTool[];
+  servers: string[];
+  close: () => Promise<void>;
+}
+
+/** Per-user MCP tools for one agent, sharing the agent's registry. */
+export class UserMcpRegistry {
+  constructor(
+    private readonly agentDir: string,
+    private readonly registry: McpRegistry = new McpRegistry(),
+  ) {}
+
+  toolsFor(userId: string): Promise<AgentTool[]> {
+    return this.registry.toolsFor(userMcpDir(this.agentDir, userId));
+  }
+
+  close(): Promise<void> {
+    return this.registry.close();
+  }
+}
+
+/** Per-user MCP config lives beside that user's memory and skills. */
+export function userMcpDir(agentDir: string, userId: string): string {
+  return join(agentDir, "users", userId, "mcp");
+}
+
+export function userMcpConfigFile(agentDir: string, userId: string): string {
+  return join(userMcpDir(agentDir, userId), "mcp.json");
+}
+
+/** Reads one user's MCP config, validating it without connecting. */
+export function readUserMcpConfig(agentDir: string, userId: string): McpConfig {
+  return readConfig(userMcpDir(agentDir, userId));
+}
+
+/** Writes one user's MCP config back to disk, creating the directory when needed. */
+export function writeUserMcpConfig(agentDir: string, userId: string, config: McpConfig): void {
+  writeMcpConfig(userMcpDir(agentDir, userId), config);
 }

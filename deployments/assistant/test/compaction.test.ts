@@ -54,6 +54,8 @@ function config(overrides: Partial<AssistantConfig> = {}): AssistantConfig {
     allowedUsers: [],
     deniedUsers: [],
     allowUserMcp: false,
+    allowAgentMcp: false,
+    agentMcpAllowedUsers: [],
     userMcpAllowedUsers: [],
     otel: null,
     reasoningEffort: "off",

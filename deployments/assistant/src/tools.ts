@@ -137,8 +137,16 @@ export function skillImportTool(
   };
 }
 
-export const SERVER_TOOL_INSTRUCTIONS = `# Server tools
-Tool names starting with \`${SERVER_TOOL_PREFIX}\` or \`${MCP_TOOL_PREFIX}\` are executed by this server. Client-provided tools keep their original names and are executed by the caller; both prefixes are reserved. \`server_session_search\` searches this user's persisted conversation history. \`${MCP_TOOL_PREFIX}<server>_<tool>\` tools come from this agent's configured MCP servers.`;
+export const SERVER_TOOL_INSTRUCTIONS = `# Server tools vs client tools
+Two tool families reach you, and the prefix tells you which machine runs them.
+
+**\`${SERVER_TOOL_PREFIX}*\` — run by this server.** Memory, skills, handoffs, session search, the server workspace files, and \`server_mcp_*\` are all server-side. They persist independently of whichever client is talking, so they are the continuity layer: memory and skills survive across harnesses and chats, and the server workspace is where autonomous work leaves its results. Their paths and state belong to the server, not the user's device.
+
+**\`${MCP_TOOL_PREFIX}<server>_<tool>\` — run by this server too**, proxied to one of the agent's configured MCP servers. Same trust zone as other server tools; each tool's description names the MCP server and tool it maps from.
+
+**Any other tool — provided by the client and runs there.** Its paths, shell, and data live on the end user's device, and it exists only in clients that supply tools at all (desktop/CLI harnesses do; bot chats and the web UI usually do not). Names without either prefix stay exactly as the client sent them. Both prefixes are reserved and a client cannot use them.
+
+When it matters which side a file or command lands on, decide from the prefix: \`server_\` means the server, no prefix means the client. \`server_session_search\` searches this user's persisted conversation history.`;
 
 const OperationSchema = Type.Object({
   action: StringEnum(["add", "patch", "remove"] as const, {

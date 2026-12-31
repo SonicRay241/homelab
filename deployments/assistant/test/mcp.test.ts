@@ -1,20 +1,18 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   createMcpToolName,
-  loadAgentMcp,
-  mcpAddTool,
   mcpConfigFile,
-  mcpListTool,
-  mcpRemoveTool,
+  mcpConfigTools,
+  McpRegistry,
   parseMcpConfig,
-  UserMcpRegistry,
   userMcpConfigFile,
   userMcpDir,
 } from "../src/mcp.ts";
-import { isUserMcpAllowed, type AssistantConfig } from "../src/config.ts";
+import { isAgentMcpAllowed, isUserMcpAllowed, type AssistantConfig } from "../src/config.ts";
+import { McpOAuthProvider, oauthStateFile } from "../src/mcp-oauth.ts";
 
 const dirs: string[] = [];
 const fixture = join(import.meta.dir, "fixtures", "mcp-echo.mjs");
@@ -101,25 +99,23 @@ describe("MCP stdio bridge", () => {
       command: process.execPath,
       args: [fixture],
     };
-    writeFileSync(join(dir, "mcp.json"), JSON.stringify({ mcpServers: { fixture: server }, disabledServers: ["fixture"] }));
-    const disabled = await loadAgentMcp(dir);
-    expect(disabled.tools).toHaveLength(0);
-    expect(disabled.servers).toHaveLength(0);
-    await disabled.close();
-
-    writeFileSync(
-      join(dir, "mcp.json"),
-      JSON.stringify({
-        mcpServers: { fixture: { ...server, enabled: false } },
-        enabledServers: ["fixture"],
-      }),
-    );
-    const enabled = await loadAgentMcp(dir);
+    const registry = new McpRegistry();
     try {
-      expect(enabled.servers).toEqual(["fixture"]);
-      expect(enabled.tools).toHaveLength(1);
+      writeFileSync(join(dir, "mcp.json"), JSON.stringify({ mcpServers: { fixture: server }, disabledServers: ["fixture"] }));
+      expect(await registry.toolsFor(dir)).toHaveLength(0);
+      expect(registry.isConnected(dir, "fixture")).toBe(false);
+
+      writeFileSync(
+        join(dir, "mcp.json"),
+        JSON.stringify({
+          mcpServers: { fixture: { ...server, enabled: false } },
+          enabledServers: ["fixture"],
+        }),
+      );
+      expect((await registry.toolsFor(dir)).map((tool) => tool.name)).toEqual(["mcp__fixture_echo"]);
+      expect(registry.isConnected(dir, "fixture")).toBe(true);
     } finally {
-      await enabled.close();
+      await registry.close();
     }
   }, 20_000);
 
@@ -138,22 +134,55 @@ describe("MCP stdio bridge", () => {
       }),
     );
 
-    const mcp = await loadAgentMcp(dir);
+    const registry = new McpRegistry();
     try {
-      expect(mcp.servers).toEqual(["fixture"]);
-      expect(mcp.tools.map((tool) => tool.name)).toEqual(["mcp__fixture_echo"]);
+      const tools = await registry.toolsFor(dir);
+      expect(tools.map((tool) => tool.name)).toEqual(["mcp__fixture_echo"]);
+      expect(tools[0]?.description).toContain('tool "echo"');
 
-      const tool = mcp.tools[0];
-      expect(tool).toBeDefined();
-      const result = await tool!.execute("call_1", { text: "hi" });
+      const result = await tools[0]!.execute("call_1", { text: "hi" });
       expect(result.content).toEqual([{ type: "text", text: "echo:hi" }]);
       expect(result.details).toEqual({
         mcp: { server: "fixture", tool: "echo", structuredContent: undefined },
       });
     } finally {
-      await mcp.close();
+      await registry.close();
     }
   }, 20_000);
+
+  it("picks up an edited mcp.json without a restart", async () => {
+    const dir = tempDir();
+    const registry = new McpRegistry();
+    try {
+      writeFileSync(join(dir, "mcp.json"), JSON.stringify({ mcpServers: {} }));
+      expect(await registry.toolsFor(dir)).toEqual([]);
+
+      writeFileSync(
+        join(dir, "mcp.json"),
+        JSON.stringify({
+          mcpServers: { fixture: { type: "stdio", command: process.execPath, args: [fixture] } },
+        }),
+      );
+      expect((await registry.toolsFor(dir)).map((tool) => tool.name)).toEqual(["mcp__fixture_echo"]);
+
+      writeFileSync(join(dir, "mcp.json"), JSON.stringify({ mcpServers: {} }));
+      expect(await registry.toolsFor(dir)).toEqual([]);
+      expect(registry.isConnected(dir, "fixture")).toBe(false);
+    } finally {
+      await registry.close();
+    }
+  }, 20_000);
+
+  it("expands ${secret:NAME} from the agent secrets file", async () => {
+    const dir = tempDir();
+    writeFileSync(join(dir, "secrets.json"), JSON.stringify({ API_TOKEN: "s3cret" }));
+    const config = parseMcpConfig(
+      { mcpServers: { remote: { type: "http", url: "https://x.test/mcp", headers: { Authorization: "Bearer ${secret:API_TOKEN}" } } } },
+      join(dir, "mcp.json"),
+      dir,
+    );
+    expect(config.servers[0]?.headers).toEqual({ Authorization: "Bearer s3cret" });
+  });
 });
 
 describe("per-user MCP", () => {
@@ -178,15 +207,27 @@ describe("per-user MCP", () => {
     expect(isUserMcpAllowed(config(true, ["alice"]), "bob")).toBe(false);
   });
 
+  it("gates agent-wide MCP management with its own flag and allowlist", () => {
+    const config = (allowAgentMcp: boolean, users: string[]) =>
+      ({ allowAgentMcp, agentMcpAllowedUsers: users, allowedUsers: [], deniedUsers: [] }) as Pick<
+        AssistantConfig,
+        "allowAgentMcp" | "agentMcpAllowedUsers" | "allowedUsers" | "deniedUsers"
+      >;
+    expect(isAgentMcpAllowed(config(false, []), "alice")).toBe(false);
+    expect(isAgentMcpAllowed(config(true, []), "alice")).toBe(true);
+    expect(isAgentMcpAllowed(config(true, ["alice"]), "bob")).toBe(false);
+  });
+
   it("reloads a user's servers when the config file changes", async () => {
     const dir = tempDir();
-    const registry = new UserMcpRegistry(dir);
+    const registry = new McpRegistry();
     try {
-      expect(await registry.toolsFor("alice")).toEqual([]);
+      const alice = userMcpDir(dir, "alice");
+      expect(await registry.toolsFor(alice)).toEqual([]);
       writeUserConfig(dir, "alice", { mcpServers: { fixture: fixtureServer() } });
-      expect((await registry.toolsFor("alice")).map((tool) => tool.name)).toEqual(["mcp__fixture_echo"]);
+      expect((await registry.toolsFor(alice)).map((tool) => tool.name)).toEqual(["mcp__fixture_echo"]);
       writeUserConfig(dir, "alice", { mcpServers: {} });
-      expect(await registry.toolsFor("alice")).toEqual([]);
+      expect(await registry.toolsFor(alice)).toEqual([]);
     } finally {
       await registry.close();
     }
@@ -194,9 +235,8 @@ describe("per-user MCP", () => {
 
   it("manages a user's servers through the mcp_* tools", async () => {
     const dir = tempDir();
-    const add = mcpAddTool(dir, "alice");
-    const list = mcpListTool(dir, "alice");
-    const remove = mcpRemoveTool(dir, "alice");
+    const registry = new McpRegistry();
+    const { add, list, remove } = mcpConfigTools({ dir: userMcpDir(dir, "alice"), registry });
     try {
       await add.execute("call_1", { name: "fixture", type: "stdio", command: process.execPath, args: [fixture] });
       const listed = await list.execute("call_2", {});
@@ -208,6 +248,7 @@ describe("per-user MCP", () => {
       await expect(add.execute("call_5", { name: "bad name" })).rejects.toThrow("invalid MCP server name");
       expect(userMcpDir(dir, "alice")).toBe(join(dir, "users", "alice", "mcp"));
     } finally {
+      await registry.close();
       rmSync(join(dir, "users"), { recursive: true, force: true });
     }
   });
@@ -215,12 +256,30 @@ describe("per-user MCP", () => {
   it("does not leak one user's servers to another", async () => {
     const dir = tempDir();
     writeUserConfig(dir, "alice", { mcpServers: { fixture: fixtureServer() } });
-    const registry = new UserMcpRegistry(dir);
+    const registry = new McpRegistry();
     try {
-      expect((await registry.toolsFor("alice")).map((tool) => tool.name)).toEqual(["mcp__fixture_echo"]);
-      expect(await registry.toolsFor("bob")).toEqual([]);
+      expect((await registry.toolsFor(userMcpDir(dir, "alice"))).map((tool) => tool.name)).toEqual(["mcp__fixture_echo"]);
+      expect(await registry.toolsFor(userMcpDir(dir, "bob"))).toEqual([]);
     } finally {
       await registry.close();
     }
   }, 20_000);
+});
+
+describe("MCP OAuth state", () => {
+  it("persists registration, tokens and a pending login URL privately", () => {
+    const dir = tempDir();
+    const file = oauthStateFile(dir, "dokploy");
+    const provider = new McpOAuthProvider(file);
+    provider.saveClientInformation({ client_id: "abc", issuer: "https://auth.test" });
+    provider.saveTokens({ access_token: "a", token_type: "Bearer", expires_in: 3600, refresh_token: "r" });
+    provider.redirectToAuthorization(new URL("https://auth.test/authorize?x=1"));
+
+    const reopened = new McpOAuthProvider(file);
+    expect(reopened.clientInformation()?.client_id).toBe("abc");
+    expect(reopened.hasRefreshToken).toBe(true);
+    expect(reopened.pendingAuthorizationUrl).toBe("https://auth.test/authorize?x=1");
+    expect(reopened.expiresAt ?? 0).toBeGreaterThan(Date.now());
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+  });
 });

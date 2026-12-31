@@ -14,7 +14,7 @@ import {
   extractClientTools,
 } from "../src/openai.ts";
 import { runResponse } from "../src/runner.ts";
-import { mcpAddTool, UserMcpRegistry } from "../src/mcp.ts";
+import { mcpConfigTools, McpRegistry, userMcpDir } from "../src/mcp.ts";
 import { SessionStore } from "../src/sessions.ts";
 
 const captured: Record<string, unknown>[] = [];
@@ -129,6 +129,8 @@ async function setup(): Promise<{ config: AssistantConfig; sessions: SessionStor
     allowedUsers: [],
     deniedUsers: [],
     allowUserMcp: false,
+    allowAgentMcp: false,
+    agentMcpAllowedUsers: [],
     userMcpAllowedUsers: [],
     otel: null,
     reasoningEffort: "off",
@@ -170,8 +172,7 @@ async function streamChat(
           handoffStore: handoffs,
           agentIds: ["default"],
           knownUsers: [],
-          mcpTools: [],
-          body,
+                    body,
           trace: "no",
           sse: sink,
         });
@@ -420,8 +421,7 @@ describe("reasoning streaming", () => {
       handoffStore: handoffs,
       agentIds: ["default"],
       knownUsers: [],
-      mcpTools: [],
-      body: { input: "hi" },
+            body: { input: "hi" },
       trace: "no",
       sse: {
         send: (type, payload) => events.push({ type, ...payload }),
@@ -486,8 +486,7 @@ describe("persisted compaction", () => {
       handoffStore: handoffs,
       agentIds: ["default"],
       knownUsers: [],
-      mcpTools: [],
-      trace: "no" as const,
+            trace: "no" as const,
       replay: true,
     };
 
@@ -568,8 +567,7 @@ describe("request-level compaction", () => {
       handoffStore: handoffs,
       agentIds: ["default"],
       knownUsers: [],
-      mcpTools: [],
-      trace: "no",
+            trace: "no",
       replay: true,
       body: {
         input,
@@ -604,8 +602,7 @@ describe("server-side compaction item", () => {
       handoffStore: handoffs,
       agentIds: ["default"],
       knownUsers: [],
-      mcpTools: [],
-      trace: "no",
+            trace: "no",
       replay: true,
       body: { input, context_management: [{ type: "compaction", compact_threshold: 250 }] },
     });
@@ -624,8 +621,7 @@ describe("server-side compaction item", () => {
       handoffStore: handoffs,
       agentIds: ["default"],
       knownUsers: [],
-      mcpTools: [],
-      trace: "no",
+            trace: "no",
       body: { input: [...output, { type: "message", role: "user", content: "and now?" }] },
     });
     const sent = captured.at(-1)?.messages as Record<string, unknown>[];
@@ -652,8 +648,7 @@ describe("explicit compaction trigger", () => {
       handoffStore: handoffs,
       agentIds: ["default"],
       knownUsers: [],
-      mcpTools: [],
-      trace: "no",
+            trace: "no",
       body: {
         stream: true,
         store: false,
@@ -686,8 +681,7 @@ describe("explicit compaction trigger", () => {
       handoffStore: handoffs,
       agentIds: ["default"],
       knownUsers: [],
-      mcpTools: [],
-      trace: "no",
+            trace: "no",
       body: {
         store: false,
         input: [
@@ -730,8 +724,7 @@ describe("raw log retention", () => {
       handoffStore: handoffs,
       agentIds: ["default"],
       knownUsers: [],
-      mcpTools: [],
-      trace: "no",
+            trace: "no",
       replay: true,
       body: chatRequestToResponses({ model: "default", messages }),
     });
@@ -766,8 +759,7 @@ describe("raw log retention", () => {
       handoffStore: handoffs,
       agentIds: ["default"],
       knownUsers: [],
-      mcpTools: [],
-      trace: "no",
+            trace: "no",
       replay: true,
       body: chatRequestToResponses({ model: "default", messages: replay }),
     });
@@ -804,8 +796,7 @@ describe("replayed transcripts", () => {
       handoffStore: handoffs,
       agentIds: ["default"],
       knownUsers: [],
-      mcpTools: [],
-      body,
+            body,
       trace: "no",
     });
 
@@ -833,8 +824,7 @@ describe("SOUL.md hot swap", () => {
       handoffStore: handoffs,
       agentIds: ["default"],
       knownUsers: [],
-      mcpTools: [],
-      body,
+            body,
       trace: "no",
     });
   }
@@ -881,7 +871,7 @@ describe("SOUL.md hot swap", () => {
 describe("per-user MCP through runResponse", () => {
   it("exposes mcp_* tools only when allowUserMcp is set and reloads servers between turns", async () => {
     const { config, sessions, handoffs } = await setup();
-    const registry = new UserMcpRegistry(config.agentDir);
+    const registry = new McpRegistry();
     const fixture = join(import.meta.dir, "fixtures", "mcp-echo.mjs");
     const run = (body: Record<string, unknown>) =>
       runResponse({
@@ -894,8 +884,7 @@ describe("per-user MCP through runResponse", () => {
         handoffStore: handoffs,
         agentIds: ["default"],
         knownUsers: [],
-        mcpTools: [],
-        userMcpRegistry: registry,
+        mcpRegistry: registry,
         body,
         trace: "no",
       });
@@ -911,7 +900,7 @@ describe("per-user MCP through runResponse", () => {
       await run({ input: [{ type: "message", role: "user", content: "hi" }] });
       expect(toolNames()).toContain("server_mcp_add");
 
-      await mcpAddTool(config.agentDir, "alice").execute("call_1", {
+      await mcpConfigTools({ dir: userMcpDir(config.agentDir, "alice"), registry }).add.execute("call_1", {
         name: "fixture",
         type: "stdio",
         command: process.execPath,

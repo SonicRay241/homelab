@@ -77,6 +77,10 @@ export interface AssistantConfig {
   allowUserMcp: boolean;
   /** User ids allowed per-user MCP; empty allows every user of the agent. */
   userMcpAllowedUsers: string[];
+  /** Whether users may manage this agent's shared MCP servers through the mcp_* tools. */
+  allowAgentMcp: boolean;
+  /** User ids allowed to manage the agent-wide MCP config; empty allows every user of the agent. */
+  agentMcpAllowedUsers: string[];
   infisical: InfisicalConfig;
   otel: OtelConfig | null;
   refreshMs: number;
@@ -104,14 +108,36 @@ export function isUserAllowed(
   return config.allowedUsers.length === 0 || config.allowedUsers.includes(userId);
 }
 
+type McpGate = Pick<AssistantConfig, "allowedUsers" | "deniedUsers"> & {
+  allow?: boolean;
+  allowlist?: string[];
+};
+
+function mcpAllowed(gate: McpGate, userId: string): boolean {
+  if (!gate.allow || !isUserAllowed(gate, userId)) return false;
+  return gate.allowlist === undefined || gate.allowlist.length === 0 || gate.allowlist.includes(userId);
+}
+
 /** Per-user MCP is off unless `allowUserMcp` is on; an empty allowlist then allows every user of the agent. */
 export function isUserMcpAllowed(
   config: Pick<AssistantConfig, "allowUserMcp" | "userMcpAllowedUsers" | "allowedUsers" | "deniedUsers">,
   userId: string,
 ): boolean {
-  if (!config.allowUserMcp || !isUserAllowed(config, userId)) return false;
-  if (config.deniedUsers.includes(userId)) return false;
-  return config.userMcpAllowedUsers.length === 0 || config.userMcpAllowedUsers.includes(userId);
+  return mcpAllowed(
+    { allowedUsers: config.allowedUsers, deniedUsers: config.deniedUsers, allow: config.allowUserMcp, allowlist: config.userMcpAllowedUsers },
+    userId,
+  );
+}
+
+/** Agent-wide MCP management affects every user of the agent, so it has its own flag and allowlist. */
+export function isAgentMcpAllowed(
+  config: Pick<AssistantConfig, "allowAgentMcp" | "agentMcpAllowedUsers" | "allowedUsers" | "deniedUsers">,
+  userId: string,
+): boolean {
+  return mcpAllowed(
+    { allowedUsers: config.allowedUsers, deniedUsers: config.deniedUsers, allow: config.allowAgentMcp, allowlist: config.agentMcpAllowedUsers },
+    userId,
+  );
 }
 
 function asBool(value: string | undefined): boolean {
@@ -299,6 +325,8 @@ export function loadConfig(): AssistantConfig {
     deniedUsers: [],
     allowUserMcp: false,
     userMcpAllowedUsers: [],
+    allowAgentMcp: false,
+    agentMcpAllowedUsers: [],
     otel: loadOtelConfig(),
     reasoningEffort: reasoningEffortEnv(),
     allowedReasoningEfforts: [],

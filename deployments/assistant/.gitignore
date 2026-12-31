@@ -41,6 +41,8 @@ agent/*/.mcp.json
 agent/*/sessions.db*
 agent/*/user-*
 agent/*/users/
+agent/*/secrets.json
+agent/*/.oauth/
 handoffs.db*
 
 # root .gitignore ignores **/.env*; keep the committed template

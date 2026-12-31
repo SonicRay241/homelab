@@ -213,9 +213,20 @@ Each agent can expose tools from one or more MCP servers in
 - Root `disabledServers` always wins; `enabledServers` overrides a server's `enabled: false`.
 - MCP tools are exposed as `mcp__<server>_<tool>` (OpenAI-safe, capped at 64 chars). They are
   server-side tools, so `x-pi-trace` covers them too.
-- Servers connect at startup. A failed connection is logged and skipped; the agent still starts.
-  An invalid config file disables MCP for that agent. Restart the assistant to reload `mcp.json`.
-- OAuth MCP auth is not implemented; use static `headers` or `env` for credentials.
+- `mcp.json` is re-read on every request and only changed files reconnect, so a server added,
+  removed, or edited is live on the next turn — no restart. A failed connection is logged and
+  skipped; an invalid config file disables MCP for that agent, and the agent still starts.
+- `${secret:NAME}` and `${file:/path}` expand in the same fields as `${VAR}`: the agent's
+  `secrets.json` (mode 0600) and a file on disk respectively, so tokens stay out of `mcp.json`.
+- HTTP/SSE servers authenticate with OAuth 2.1 (dynamic client registration + PKCE, RFC 8707
+  resource). The redirect URL is `MCP_OAUTH_CALLBACK` (default `http://127.0.0.1:53682/callback`);
+  because that lands on the user's machine, login is driven by `server_mcp_login`.
+- Tokens, client registration, and discovery state live in `<agentDir>/.oauth/<server>.json`
+  (mode 0600). Refreshes are single-flight and proactive, so a rotating refresh token is never
+  used twice. A 401 on a tool call retries once after reconnecting.
+- `server_mcp_list`, `server_mcp_add`, `server_mcp_remove`, `server_mcp_login`, and
+  `server_mcp_status` manage the agent's own servers, gated by `allowAgentMcp: true` and
+  optionally `agentMcpAllowedUsers` (an agent-wide write affects every user of that agent).
 - `mcp.json`/`.mcp.json` are gitignored; commit `mcp.example.json` instead.
 
 ### Per-user MCP
@@ -225,9 +236,10 @@ Users can have their own MCP servers in `BASEDIR/agent/<agent>/users/<user>/mcp/
 `config.yaml`, and optionally restrict who may use it with `userMcpAllowedUsers` (empty means every
 user allowed to use the agent).
 
-- When allowed, the model gets `server_mcp_list`, `server_mcp_add`, and `server_mcp_remove` to
-  manage that user's own servers. Adding `http`/`sse` entries takes `url` and `headers`, so per-user
-  auth tokens live in the user's own file rather than shared config.
+- When allowed, the model gets `server_mcp_list`, `server_mcp_add`, `server_mcp_remove`,
+  `server_mcp_login`, and `server_mcp_status` to manage that user's own servers. Adding
+  `http`/`sse` entries takes `url` and `headers`, so per-user auth tokens live in the user's own
+  file rather than shared config.
 - The user's config is re-read on each request; servers added or removed appear on the next turn
   (new conversations included) without restarting the assistant. Only changed files reconnect.
 - Per-user servers are namespaced separately per user and never shown to other users.

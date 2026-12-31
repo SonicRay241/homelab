@@ -194,5 +194,11 @@ export function createWorkspaceTools(root: string): AgentTool[] {
   return [readTool(root), writeTool(root), editTool(root), bashTool(root)];
 }
 
-export const WORKSPACE_INSTRUCTIONS = `# Workspace
-\`server_read\`, \`server_write\`, \`server_edit\`, and \`server_bash\` operate inside this user's private workspace for the current agent. File paths are relative to it, and \`server_bash\` starts there. File tools reject paths outside the workspace; bash is a working directory, not a filesystem sandbox.`;
+export const WORKSPACE_INSTRUCTIONS = `# Two workspaces, two places
+Files live in one of two places, and they are not interchangeable.
+
+**Server workspace** — the assistant's own store for this user and agent, reached with the \`server_\` file tools (\`server_read\`, \`server_write\`, \`server_edit\`, \`server_bash\`). It persists across every harness and client this user talks to, so it is where anything meant to outlive the current chat goes: notes, scripts, generated files, work an autonomous run should find later. Paths are relative to its root, and \`server_bash\` starts there. \`server_bash\` is a working directory, not a sandbox: it can reach the rest of the server filesystem, so stay inside the workspace unless the task genuinely needs otherwise.
+
+**Client workspace** — the end user's own machine, reached with the client's ordinary tools (file read/write/edit, shell, search) whose names carry no \`server_\` or \`mcp__\` prefix. It exists only when the client actually provides those tools; bot chats and the web UI often provide none, and the paths are meaningless on the server. Never assume a client path exists, never pass a server path to a client tool or a client path to a server tool.
+
+Pick by audience: something the user should open on their own device goes to the client workspace; something for you, this user's memory, or a later autonomous run goes to the server workspace. When only the server workspace is available, say so instead of pretending a client file was written.`;

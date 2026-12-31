@@ -11,6 +11,7 @@ import {
   type ToolCall,
 } from "@mariozechner/pi-ai";
 import {
+  isAgentMcpAllowed,
   isUserMcpAllowed,
   normalizeReasoningEffort,
   piThinkingLevel,
@@ -49,7 +50,7 @@ import {
   skillWriteTool,
 } from "./tools.ts";
 import { createWorkspaceTools, WORKSPACE_INSTRUCTIONS, workspaceDirectory } from "./workspace.ts";
-import { mcpAddTool, mcpListTool, mcpRemoveTool, type UserMcpRegistry } from "./mcp.ts";
+import { mcpConfigTools, mcpLoginTool, mcpStatusTool, userMcpDir, type McpRegistry } from "./mcp.ts";
 import {
   collectToolNames,
   convertInput,
@@ -230,10 +231,8 @@ export interface RunOptions {
   agentIds: string[];
   /** User ids allowed to use this agent; user-to-user handoff targets are validated against it. */
   knownUsers: string[];
-  /** MCP tools loaded for this agent at startup. */
-  mcpTools: AgentTool[];
-  /** Per-user MCP servers; re-read per turn so mcp_* changes apply to new conversations. */
-  userMcpRegistry?: UserMcpRegistry;
+  /** MCP connections for the agent; config is re-read per turn, so edits apply next turn. */
+  mcpRegistry?: McpRegistry;
   body: Record<string, unknown>;
   /** Chat clients replay the transcript; store only the new suffix against a stored prefix. */
   replay?: boolean;
@@ -695,20 +694,30 @@ export async function runResponse(options: RunOptions): Promise<Record<string, u
   const scope = { userId, userHash, agent: config.agentId };
   const skills = new SkillStore(skillDirectory(config, userId));
   const handoffTranscript = messagesToSearchText(contextMessages.slice(-20)).slice(-20_000);
-  const userMcpTools: AgentTool[] = [];
-  if (options.userMcpRegistry && isUserMcpAllowed(config, userId)) {
-    const userDir = config.agentDir;
-    userMcpTools.push(
-      namespaceServerTool(mcpListTool(userDir, userId)),
-      namespaceServerTool(mcpAddTool(userDir, userId)),
-      namespaceServerTool(mcpRemoveTool(userDir, userId)),
-    );
-    try {
-      userMcpTools.push(...(await options.userMcpRegistry.toolsFor(userId)));
-    } catch (error) {
-      console.error(`[mcp] user=${userId} agent=${config.agentId}: ${error instanceof Error ? error.message : String(error)}`);
-    }
-  }
+  const registry = options.mcpRegistry;
+  const agentMcpAllowed = registry !== undefined && isAgentMcpAllowed(config, userId);
+  const userMcpAllowed = registry !== undefined && isUserMcpAllowed(config, userId);
+  const agentMcpScope = { dir: config.agentDir, registry: registry! };
+  const userMcpScope = { dir: userMcpDir(config.agentDir, userId), registry: registry! };
+  const mcpTools: AgentTool[] = registry
+    ? [
+        ...(await registry.toolsFor(config.agentDir)),
+        ...(userMcpAllowed ? await registry.toolsFor(userMcpScope.dir) : []),
+      ]
+    : [];
+  const mcpControlTools: AgentTool[] = registry && (agentMcpAllowed || userMcpAllowed)
+    ? [
+        ...(agentMcpAllowed
+          ? Object.values(mcpConfigTools(agentMcpScope)).map(namespaceServerTool)
+          : []),
+        ...(userMcpAllowed
+          ? Object.values(mcpConfigTools(userMcpScope)).map(namespaceServerTool)
+          : []),
+        namespaceServerTool(mcpStatusTool(agentMcpAllowed ? agentMcpScope : userMcpScope)),
+        ...(agentMcpAllowed ? [namespaceServerTool(mcpLoginTool(agentMcpScope))] : []),
+        ...(userMcpAllowed ? [namespaceServerTool(mcpLoginTool(userMcpScope))] : []),
+      ]
+    : [];
   const serverTools: AgentTool[] = [
     namespaceServerTool(memoryTool(new MemoryStore(memoryDirectory(config, userId), config.memoryLimits))),
     namespaceServerTool(sessionSearchTool(sessionStore, userHash)),
@@ -731,8 +740,8 @@ export async function runResponse(options: RunOptions): Promise<Record<string, u
     namespaceServerTool(skillDeleteTool(skills)),
     namespaceServerTool(skillImportTool(skills, handoffStore, scope)),
     ...createWorkspaceTools(workspaceDirectory(config, userHash)).map((tool) => namespaceServerTool(tool)),
-    ...options.mcpTools,
-    ...userMcpTools,
+    ...mcpTools,
+    ...mcpControlTools,
   ];
   const clientToolNames = new Set(normalized.clientTools.map((tool) => tool.name));
   const tools: AgentTool[] = [...serverTools, ...normalized.clientTools.map(clientToolStub)];

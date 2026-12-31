@@ -72,6 +72,8 @@ const SET_KEYS = new Set([
   "deniedUsers",
   "allowUserMcp",
   "userMcpAllowedUsers",
+  "allowAgentMcp",
+  "agentMcpAllowedUsers",
   "reasoningEffort",
   "allowedReasoningEfforts",
 ]);
@@ -124,14 +126,19 @@ function parseEffort(raw: string): ReasoningEffort {
 }
 
 function parseValue(key: string, raw: string): string | number | boolean | string[] {
-  if (key === "allowedUsers" || key === "deniedUsers" || key === "userMcpAllowedUsers") {
+  if (
+    key === "allowedUsers" ||
+    key === "deniedUsers" ||
+    key === "userMcpAllowedUsers" ||
+    key === "agentMcpAllowedUsers"
+  ) {
     return raw
       .split(",")
       .map((user) => user.trim())
       .filter(Boolean)
       .map(validateUser);
   }
-  if (key === "vision" || key === "autoCompact" || key === "allowUserMcp") {
+  if (key === "vision" || key === "autoCompact" || key === "allowUserMcp" || key === "allowAgentMcp") {
     if (raw !== "true" && raw !== "false") throw new Error(`${key} must be true or false`);
     return raw === "true";
   }
