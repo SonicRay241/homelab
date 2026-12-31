@@ -142,7 +142,8 @@ export function createDiscordAdapter(token: string): BotAdapter {
       } else if (op === 0 && packet.t === "MESSAGE_CREATE" && isRecord(packet.d)) {
         const channelId = typeof packet.d.channel_id === "string" ? packet.d.channel_id : "";
         const message = channelId ? toMessage(packet.d, channelId, botId) : null;
-        // Ignore bots, webhooks and empty messages.
+        // Ignore bots and webhooks. The runtime decides what to answer: admin
+        // commands work without a mention, ordinary messages need one (or a DM).
         if (message && !message.fromBot) {
           if (!message.text) {
             // Empty content means the Message Content intent is not enabled for this bot.
@@ -154,10 +155,7 @@ export function createDiscordAdapter(token: string): BotAdapter {
             }
             return;
           }
-          if (message.mentionsBot || message.isDm) {
-            console.log(`[bot:discord] inbound chat=${channelId} id=${message.id} dm=${message.isDm === true}`);
-            onMessage?.(message);
-          }
+          onMessage?.(message);
         }
       } else if (op === 0 && packet.t === "INVALID_SESSION") {
         console.warn("[bot:discord] gateway invalid session, reconnecting");
