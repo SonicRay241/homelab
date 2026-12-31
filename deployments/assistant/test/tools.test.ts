@@ -1,11 +1,14 @@
 import { describe, expect, it } from "bun:test";
 import { MemoryStore } from "../src/memory.ts";
+import { SessionStore } from "../src/sessions.ts";
 import {
   isServerToolName,
   memoryTool,
   namespaceServerTool,
+  SERVER_TOOL_HEADER,
   SERVER_TOOL_INSTRUCTIONS,
   SERVER_TOOL_PREFIX,
+  sessionRecentTool,
 } from "../src/tools.ts";
 
 describe("server tool namespacing", () => {
@@ -38,8 +41,18 @@ describe("server tool namespacing", () => {
   });
 
   it("explains the convention in the system prompt block", () => {
+    expect(SERVER_TOOL_INSTRUCTIONS.startsWith(SERVER_TOOL_HEADER)).toBe(true);
     expect(SERVER_TOOL_INSTRUCTIONS).toContain("`server_`");
-    expect(SERVER_TOOL_INSTRUCTIONS).toContain("`mcp__`");
-    expect(SERVER_TOOL_INSTRUCTIONS).toContain("Client-provided tools");
+    expect(SERVER_TOOL_INSTRUCTIONS).toContain("`mcp__<server>_<tool>`");
+    expect(SERVER_TOOL_INSTRUCTIONS).toContain("belongs to the harness");
+    expect(SERVER_TOOL_INSTRUCTIONS).toContain("`server_session_recent`");
+    // Default to the harness's tools; server tools only when the task needs them.
+    expect(SERVER_TOOL_INSTRUCTIONS).toContain("Prefer the harness's tools by default");
+  });
+
+  it("advertises the recent-conversations tool under the server prefix", () => {
+    const tool = namespaceServerTool(sessionRecentTool(new SessionStore(":memory:"), "hash"));
+    expect(tool.name).toBe("server_session_recent");
+    expect(tool.description).toContain("conversation_id");
   });
 });

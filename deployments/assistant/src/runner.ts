@@ -41,7 +41,9 @@ import {
   isServerToolName,
   memoryTool,
   namespaceServerTool,
+  SERVER_TOOL_HEADER,
   SERVER_TOOL_INSTRUCTIONS,
+  sessionRecentTool,
   sessionSearchTool,
   skillDeleteTool,
   skillImportTool,
@@ -120,9 +122,12 @@ function loadSoul(config: AssistantConfig): Promise<string> {
   return snapshot;
 }
 
-/** Replaces the SOUL prefix of a stored prompt while keeping its frozen memory/skills snapshot. */
+/**
+ * Replaces the SOUL prefix of a stored prompt while keeping its frozen memory/skills snapshot.
+ * Splits on the stable header of the server-tool block, so edits to its body still match.
+ */
 function withSoul(stored: string, soul: string): string {
-  const marker = stored.indexOf(SERVER_TOOL_INSTRUCTIONS);
+  const marker = stored.indexOf(SERVER_TOOL_HEADER);
   return marker < 0 ? stored : `${soul}\n\n${stored.slice(marker)}`;
 }
 
@@ -721,6 +726,7 @@ export async function runResponse(options: RunOptions): Promise<Record<string, u
   const serverTools: AgentTool[] = [
     namespaceServerTool(memoryTool(new MemoryStore(memoryDirectory(config, userId), config.memoryLimits))),
     namespaceServerTool(sessionSearchTool(sessionStore, userHash)),
+    namespaceServerTool(sessionRecentTool(sessionStore, userHash)),
     namespaceServerTool(
       handoffSendTool({
         store: handoffStore,

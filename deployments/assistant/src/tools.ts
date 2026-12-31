@@ -137,16 +137,19 @@ export function skillImportTool(
   };
 }
 
-export const SERVER_TOOL_INSTRUCTIONS = `# Server tools vs client tools
-Two tool families reach you, and the prefix tells you which machine runs them.
+/** Stable first line of the block below; stored prompts are re-anchored on it when SOUL.md changes. */
+export const SERVER_TOOL_HEADER = "# Which tools are yours and which belong to the harness";
 
-**\`${SERVER_TOOL_PREFIX}*\` — run by this server.** Memory, skills, handoffs, session search, the server workspace files, and \`server_mcp_*\` are all server-side. They persist independently of whichever client is talking, so they are the continuity layer: memory and skills survive across harnesses and chats, and the server workspace is where autonomous work leaves its results. Their paths and state belong to the server, not the user's device.
+export const SERVER_TOOL_INSTRUCTIONS = `${SERVER_TOOL_HEADER}
+Two kinds of tool reach you, and their names tell you which is which. Do not confuse them, and never assume a name you see twice means the same thing: several harnesses also ship their own read, write, edit, and shell tools.
 
-**\`${MCP_TOOL_PREFIX}<server>_<tool>\` — run by this server too**, proxied to one of the agent's configured MCP servers. Same trust zone as other server tools; each tool's description names the MCP server and tool it maps from.
+**\`${SERVER_TOOL_PREFIX}*\` and \`${MCP_TOOL_PREFIX}<server>_<tool>\` are yours: the server's global tools for your own workspace.** They run here, on this server, and they are the same in every client, every harness, and every conversation. They own your persistent state: memory, skills, handoffs, and the server workspace files (paths relative to that workspace, \`server_bash\` starting there). Their paths exist on the server, not on the user's device, and their state outlives the current chat, so use them for anything that has to survive the conversation or be shared with another agent or user. The \`server_\` set is \`server_memory\`, \`server_read\`, \`server_write\`, \`server_edit\`, \`server_bash\`, \`server_skill_*\`, \`server_session_recent\`, \`server_session_search\`, \`server_handoff_*\`, and the \`server_mcp_*\` tools that manage the agent's MCP servers; the MCP servers' own tools arrive as \`mcp__<server>_<tool>\`.
 
-**Any other tool — provided by the client and runs there.** Its paths, shell, and data live on the end user's device, and it exists only in clients that supply tools at all (desktop/CLI harnesses do; bot chats and the web UI usually do not). Names without either prefix stay exactly as the client sent them. Both prefixes are reserved and a client cannot use them.
+**Every other tool, with no \`server_\` or \`mcp__\` prefix, belongs to the harness the user is talking through.** Its paths, shell, files, and data live on the end user's machine, and it exists only in clients that supply tools at all (desktop and CLI harnesses do; bot chats and the web UI usually do not). Names like \`read\`, \`write\`, \`edit\`, \`bash\`, or \`grep\` are the harness's, not yours, even when a server tool has the same name behind the prefix. Never pass a server path to a harness tool or a harness path to a server tool, and never claim a harness write landed on the server or the reverse.
 
-When it matters which side a file or command lands on, decide from the prefix: \`server_\` means the server, no prefix means the client. \`server_session_search\` searches this user's persisted conversation history.`;
+**Prefer the harness's tools by default.** When a harness tool can do the job, use it rather than the server equivalent: the user expects the work to happen on their own machine, in their own files. Reach for a \`server_\` tool when the task genuinely needs one — persistent state (memory, skills, handoffs, session history), something that must outlive this chat or be visible to another agent, or a capability the harness lacks. If the harness provides no tool for what you need and a server tool covers it, use the server tool and say which machine the work landed on.
+
+Both prefixes are reserved: a client cannot shadow a server tool, and when a name appears twice the prefixed one is the server's. \`server_session_recent\` lists this user's last conversations (prose only, no tool traffic) and \`server_session_search\` searches the persisted history when the topic is not recent.`;
 
 const OperationSchema = Type.Object({
   action: StringEnum(["add", "patch", "remove"] as const, {
@@ -213,6 +216,7 @@ export function memoryTool(store: MemoryStore): AgentTool<typeof MemoryParams> {
 const SessionSearchParams = Type.Object({
   query: Type.String({ description: "Case-insensitive text to find in past conversations" }),
   response_id: Type.Optional(Type.String({ description: "Restrict the search to one response id" })),
+  conversation_id: Type.Optional(Type.String({ description: "Restrict the search to one conversation id" })),
   limit: Type.Optional(Type.Number({ description: "Maximum results (default 5, max 20)" })),
 });
 
@@ -223,15 +227,57 @@ export function sessionSearchTool(store: SessionStore, userHash: string): AgentT
     name: "session_search",
     label: "Session Search",
     description:
-      "Search this user's persisted past conversations. Returns the best match with its surrounding " +
-      "messages (`context`), plus other matches with response_id, timestamp, and a short snippet. " +
-      "Use it when the user refers to something discussed earlier that is no longer in context.",
+      "Search this user's persisted past conversations, including conversations no longer in context. " +
+      "Returns the best match with its surrounding messages (`context`), plus other matches with " +
+      "response_id, conversation_id, timestamp, and a short snippet. Matches exact text first and " +
+      "falls back to fuzzy matching (tolerates typos and word order). Use it to find the " +
+      "conversation_id of a topic discussed earlier.",
     parameters: SessionSearchParams,
     execute: async (_toolCallId, params) => {
-      const results = store.search(userHash, params.query, params.limit ?? 5, params.response_id);
+      const results = store.search(
+        userHash,
+        params.query,
+        params.limit ?? 5,
+        params.response_id,
+        params.conversation_id,
+      );
       const top = results[0];
       const context = top ? store.context(userHash, top.message_id) : [];
       return result({ success: true, query: params.query, results, context });
+    },
+  };
+}
+
+const SessionRecentParams = Type.Object({
+  limit: Type.Optional(Type.Number({ description: "How many conversations to return (default 5, max 20)" })),
+  conversation_id: Type.Optional(
+    Type.String({ description: "Load this one conversation in full instead of the recent list" }),
+  ),
+});
+
+type SessionRecentParams = Static<typeof SessionRecentParams>;
+
+export function sessionRecentTool(store: SessionStore, userHash: string): AgentTool<typeof SessionRecentParams> {
+  return {
+    name: "session_recent",
+    label: "Session Recent",
+    description:
+      "Return this user's last N conversations (newest first) with their conversation_id, timestamp, " +
+      "and the user/assistant messages. Tool calls, tool results, and reasoning are stripped, so the " +
+      "transcript reads the same regardless of which client or tools produced it. `truncated` marks a " +
+      "transcript cut to the most recent messages; `document_path` (when present) is a workspace " +
+      "markdown file with turns archived after compaction, readable with server_read. Use it to catch " +
+      "up on what was discussed before, and pass conversation_id back here or to server_session_search " +
+      "to dig further.",
+    parameters: SessionRecentParams,
+    execute: async (_toolCallId, params) => {
+      if (params.conversation_id) {
+        const conversation = store.conversation(userHash, params.conversation_id);
+        if (!conversation) return result({ success: false, error: "conversation not found" });
+        return result({ success: true, conversation });
+      }
+      const conversations = store.recent(userHash, params.limit ?? 5);
+      return result({ success: true, conversations });
     },
   };
 }

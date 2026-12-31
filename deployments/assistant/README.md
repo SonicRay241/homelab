@@ -32,8 +32,17 @@ client ──Bearer sk-...──> assistant :8787
 - Automatic compaction summarizes older turns when the estimated context crosses a configurable
   fraction of the context window, keeping recent turns verbatim for long-running chats.
 - Server file/shell tools (`server_read`, `server_write`, `server_edit`, `server_bash`) run in a
-  per-agent, per-user workspace (`BASEDIR/agent/<agent>/user-<key-hash>`); `server_session_search`
-  searches this user's persisted conversations.
+  per-agent, per-user workspace (`BASEDIR/agent/<agent>/user-<key-hash>`).
+- Continuity across conversations: `server_session_recent` returns this user's last N conversations
+  with prose only (no tool traffic), and `server_session_search` searches the persisted history,
+  falling back to fuzzy matching so typos and word order still find the right conversation id.
+- Every agent's system prompt carries the same global block (`SERVER_TOOL_INSTRUCTIONS` in
+  `src/tools.ts`), so no agent has to be told twice: `server_*` and `mcp__*` are the server's global
+  tools for its own workspace and persistent state, while every unprefixed tool belongs to the
+  end-user harness and runs on their machine. The block also tells the model to prefer the
+  harness's tools by default and reach for a server tool only when the task needs one (persistent
+  state, something outliving the chat, or a capability the harness lacks). It sits directly after
+  `SOUL.md`, and continued conversations re-anchor on its first line when `SOUL.md` changes.
 - Hermes-style persistent memory per user, with `MEMORY.md` (agent notes, 2200 chars) and
   `USER.md` (user profile, 1375 chars), injected as a frozen snapshot at conversation start.
 - Multi-user via Infisical secrets: secret **name** is the user id, secret **value** is that user's
@@ -533,7 +542,18 @@ One SQLite database per agent: `BASEDIR/agent/<agent>/sessions.db` (WAL mode), t
 - `server_session_search` searches only the current user's messages in the current agent database.
   It returns the best matching turn with its surrounding messages (`context`, ordered by timestamp
   and insertion order), plus `response_id`, conversation id, timestamp, and a snippet for other
-  matches. Pass `response_id` to restrict the search to one stored response.
+  matches. Pass `response_id` or `conversation_id` to restrict the search to one stored response or
+  conversation. Exact substring matching runs first; when it finds nothing, a fuzzy fallback scans
+  the newest 5,000 user/assistant message rows, requires every query word to fuzzy-match a word in
+  the message (one edit allowed for words of length 4+), and ranks hits by match quality, so typos
+  and word order still land on the right conversation.
+- `server_session_recent` returns the last N conversations (default 5, max 20) for the current user,
+  newest first: `conversation_id`, `updated_at`, `messages` (user and assistant text only), and
+  `truncated`/`document_path`. Tool calls, tool results, and reasoning are stripped, so the
+  transcript is portable across harnesses with different tool sets. Each conversation is cut to its
+  most recent ~4,000 characters; `document_path` links the workspace markdown holding turns that
+  were archived after compaction. Pass `conversation_id` to load one conversation instead of the
+  list. Together with `server_session_search` this is the cross-conversation continuity layer.
 - The old full-snapshot schema (`messages` JSON per row) is migrated automatically on startup.
 - Upgrading from the pre-compaction schema (master) is in place: missing `compaction`/`conversation`
   tables are created, conversation rows are backfilled, and `PRAGMA user_version` is set to `2`.

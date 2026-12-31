@@ -568,6 +568,123 @@ describe("SessionStore", () => {
     version.close();
   });
 
+  it("returns recent conversations newest first with prose only", async () => {
+    const store = open(await dbFile());
+    store.save({
+      responseId: "resp_old",
+      userHash: "user-a",
+      agentId: "default",
+      createdAt: 10,
+      systemPrompt: "system",
+      messages: [user("first question"), assistant([text("first answer")])],
+      response: { id: "resp_old" },
+    });
+    // Second conversation: includes server tool traffic that must not leak into the transcript.
+    store.save({
+      responseId: "resp_new",
+      userHash: "user-a",
+      agentId: "default",
+      createdAt: 20,
+      systemPrompt: "system",
+      messages: [
+        user("second question"),
+        assistant([toolCall("srv_1", "server_bash"), text("running it")]),
+        toolResult("srv_1", "server_bash", "sensitive output"),
+      ],
+      response: { id: "resp_new" },
+    });
+    // Another user's conversation must never surface.
+    store.save({
+      responseId: "resp_bob",
+      userHash: "user-b",
+      agentId: "default",
+      createdAt: 30,
+      systemPrompt: "system",
+      messages: [user("bob question"), assistant([text("bob answer")])],
+      response: { id: "resp_bob" },
+    });
+
+    const recent = store.recent("user-a", 5);
+    expect(recent.map((entry) => entry.conversation_id)).toEqual(["resp_new", "resp_old"]);
+    expect(recent[0]?.messages).toEqual([
+      { role: "user", text: "second question" },
+      { role: "assistant", text: "running it" },
+    ]);
+    expect(JSON.stringify(recent)).not.toContain("sensitive output");
+    expect(JSON.stringify(recent)).not.toContain("server_bash");
+    expect(store.recent("user-a", 1)).toHaveLength(1);
+    expect(store.conversation("user-a", "resp_new")?.messages).toHaveLength(2);
+    expect(store.conversation("user-a", "resp_bob")).toBeNull();
+  });
+
+  it("truncates a long recent conversation to its latest messages", async () => {
+    const store = open(await dbFile());
+    store.save({
+      responseId: "resp_long",
+      userHash: "user-a",
+      agentId: "default",
+      createdAt: 1,
+      systemPrompt: "system",
+      messages: [
+        user("old question"),
+        assistant([text("old answer")]),
+        user("new question"),
+        assistant([text("new answer")]),
+      ],
+      response: { id: "resp_long" },
+    });
+    const conversation = store.conversation("user-a", "resp_long", 20);
+    expect(conversation?.truncated).toBe(true);
+    expect(conversation?.messages.at(-1)?.text).toBe("new answer");
+    expect(conversation?.messages.length).toBeLessThan(4);
+  });
+
+  it("falls back to fuzzy search when exact matching finds nothing", async () => {
+    const store = open(await dbFile());
+    store.save({
+      responseId: "resp_fuzzy",
+      userHash: "user-a",
+      agentId: "default",
+      createdAt: 1,
+      systemPrompt: "system",
+      messages: [user("the homelab vault path is /srv/vault"), assistant([text("noted")])],
+      response: { id: "resp_fuzzy" },
+    });
+
+    // Exact hit still wins.
+    expect(store.search("user-a", "vault")[0]?.response_id).toBe("resp_fuzzy");
+    // Typo and reordered multi-word queries resolve to the same conversation.
+    expect(store.search("user-a", "homelob")[0]?.conversation_id).toBe("resp_fuzzy");
+    expect(store.search("user-a", "path vault")[0]?.conversation_id).toBe("resp_fuzzy");
+    // Nonsense stays empty instead of returning unrelated rows.
+    expect(store.search("user-a", "zzzzqqqq")).toEqual([]);
+  });
+
+  it("restricts fuzzy and recent lookups to the requesting user and conversation", async () => {
+    const store = open(await dbFile());
+    store.save({
+      responseId: "resp_a",
+      userHash: "user-a",
+      agentId: "default",
+      createdAt: 1,
+      systemPrompt: "system",
+      messages: [user("alpha topic about kubernetes")],
+      response: { id: "resp_a" },
+    });
+    store.save({
+      responseId: "resp_b",
+      userHash: "user-a",
+      agentId: "default",
+      createdAt: 2,
+      systemPrompt: "system",
+      messages: [user("beta topic about kubernetes")],
+      response: { id: "resp_b" },
+    });
+    expect(store.search("user-a", "kuberntes", 5, undefined, "resp_a")).toHaveLength(1);
+    expect(store.search("user-a", "kuberntes", 5, undefined, "resp_a")[0]?.conversation_id).toBe("resp_a");
+    expect(store.search("user-b", "kuberntes")).toEqual([]);
+  });
+
   it("migrates the legacy full-snapshot schema into turns and chat rows", async () => {
     const file = await dbFile();
     const messages = [user("the vault path is /srv/vault"), assistant([text("I will remember that.")])];
