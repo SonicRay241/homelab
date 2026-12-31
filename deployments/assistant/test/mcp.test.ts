@@ -1,11 +1,28 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createMcpToolName, loadAgentMcp, mcpConfigFile, parseMcpConfig } from "../src/mcp.ts";
+import {
+  createMcpToolName,
+  loadAgentMcp,
+  mcpAddTool,
+  mcpConfigFile,
+  mcpListTool,
+  mcpRemoveTool,
+  parseMcpConfig,
+  UserMcpRegistry,
+  userMcpConfigFile,
+  userMcpDir,
+} from "../src/mcp.ts";
+import { isUserMcpAllowed, type AssistantConfig } from "../src/config.ts";
 
 const dirs: string[] = [];
 const fixture = join(import.meta.dir, "fixtures", "mcp-echo.mjs");
+
+function writeUserConfig(dir: string, user: string, config: unknown): void {
+  mkdirSync(userMcpDir(dir, user), { recursive: true });
+  writeFileSync(userMcpConfigFile(dir, user), JSON.stringify(config));
+}
 
 function tempDir(): string {
   const dir = mkdtempSync(join(tmpdir(), "assistant-mcp-"));
@@ -135,6 +152,75 @@ describe("MCP stdio bridge", () => {
       });
     } finally {
       await mcp.close();
+    }
+  }, 20_000);
+});
+
+describe("per-user MCP", () => {
+  const fixtureServer = (extra: Record<string, unknown> = {}) => ({
+    type: "stdio",
+    command: process.execPath,
+    args: [fixture],
+    ...extra,
+  });
+
+  it("gates per-user MCP behind allowUserMcp and the allowlist", () => {
+    const config = (allowUserMcp: boolean, users: string[]) =>
+      ({
+        allowUserMcp,
+        userMcpAllowedUsers: users,
+        allowedUsers: [],
+        deniedUsers: [],
+      }) as Pick<AssistantConfig, "allowUserMcp" | "userMcpAllowedUsers" | "allowedUsers" | "deniedUsers">;
+    expect(isUserMcpAllowed(config(false, []), "alice")).toBe(false);
+    expect(isUserMcpAllowed(config(true, []), "alice")).toBe(true);
+    expect(isUserMcpAllowed(config(true, ["alice"]), "alice")).toBe(true);
+    expect(isUserMcpAllowed(config(true, ["alice"]), "bob")).toBe(false);
+  });
+
+  it("reloads a user's servers when the config file changes", async () => {
+    const dir = tempDir();
+    const registry = new UserMcpRegistry(dir);
+    try {
+      expect(await registry.toolsFor("alice")).toEqual([]);
+      writeUserConfig(dir, "alice", { mcpServers: { fixture: fixtureServer() } });
+      expect((await registry.toolsFor("alice")).map((tool) => tool.name)).toEqual(["mcp__fixture_echo"]);
+      writeUserConfig(dir, "alice", { mcpServers: {} });
+      expect(await registry.toolsFor("alice")).toEqual([]);
+    } finally {
+      await registry.close();
+    }
+  }, 20_000);
+
+  it("manages a user's servers through the mcp_* tools", async () => {
+    const dir = tempDir();
+    const add = mcpAddTool(dir, "alice");
+    const list = mcpListTool(dir, "alice");
+    const remove = mcpRemoveTool(dir, "alice");
+    try {
+      await add.execute("call_1", { name: "fixture", type: "stdio", command: process.execPath, args: [fixture] });
+      const listed = await list.execute("call_2", {});
+      const text = listed.content[0];
+      expect(text?.type === "text" ? text.text : "").toContain('"name":"fixture"');
+      await remove.execute("call_3", { name: "fixture" });
+      const empty = await list.execute("call_4", {});
+      expect(empty.content[0]?.type === "text" ? empty.content[0].text : "").toContain('"servers":[]');
+      await expect(add.execute("call_5", { name: "bad name" })).rejects.toThrow("invalid MCP server name");
+      expect(userMcpDir(dir, "alice")).toBe(join(dir, "users", "alice", "mcp"));
+    } finally {
+      rmSync(join(dir, "users"), { recursive: true, force: true });
+    }
+  });
+
+  it("does not leak one user's servers to another", async () => {
+    const dir = tempDir();
+    writeUserConfig(dir, "alice", { mcpServers: { fixture: fixtureServer() } });
+    const registry = new UserMcpRegistry(dir);
+    try {
+      expect((await registry.toolsFor("alice")).map((tool) => tool.name)).toEqual(["mcp__fixture_echo"]);
+      expect(await registry.toolsFor("bob")).toEqual([]);
+    } finally {
+      await registry.close();
     }
   }, 20_000);
 });

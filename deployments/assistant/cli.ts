@@ -36,6 +36,11 @@ const CONFIG_EXAMPLE = `# Optional per-agent overrides. Everything unset comes f
 #   - alice
 # deniedUsers:
 #   - mallory
+# Allow users to add their own MCP servers with the mcp_* tools.
+# allowUserMcp: false
+# If non-empty, only these users may use per-user MCP.
+# userMcpAllowedUsers:
+#   - alice
 # reasoningEffort: off
 # allowedReasoningEfforts:
 #   - low
@@ -65,6 +70,8 @@ const SET_KEYS = new Set([
   "userLimit",
   "allowedUsers",
   "deniedUsers",
+  "allowUserMcp",
+  "userMcpAllowedUsers",
   "reasoningEffort",
   "allowedReasoningEfforts",
 ]);
@@ -117,14 +124,14 @@ function parseEffort(raw: string): ReasoningEffort {
 }
 
 function parseValue(key: string, raw: string): string | number | boolean | string[] {
-  if (key === "allowedUsers" || key === "deniedUsers") {
+  if (key === "allowedUsers" || key === "deniedUsers" || key === "userMcpAllowedUsers") {
     return raw
       .split(",")
       .map((user) => user.trim())
       .filter(Boolean)
       .map(validateUser);
   }
-  if (key === "vision" || key === "autoCompact") {
+  if (key === "vision" || key === "autoCompact" || key === "allowUserMcp") {
     if (raw !== "true" && raw !== "false") throw new Error(`${key} must be true or false`);
     return raw === "true";
   }

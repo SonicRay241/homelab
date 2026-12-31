@@ -14,6 +14,7 @@ import {
   extractClientTools,
 } from "../src/openai.ts";
 import { runResponse } from "../src/runner.ts";
+import { mcpAddTool, UserMcpRegistry } from "../src/mcp.ts";
 import { SessionStore } from "../src/sessions.ts";
 
 const captured: Record<string, unknown>[] = [];
@@ -127,6 +128,8 @@ async function setup(): Promise<{ config: AssistantConfig; sessions: SessionStor
     agentId: "default",
     allowedUsers: [],
     deniedUsers: [],
+    allowUserMcp: false,
+    userMcpAllowedUsers: [],
     otel: null,
     reasoningEffort: "off",
     allowedReasoningEfforts: [],
@@ -873,4 +876,51 @@ describe("SOUL.md hot swap", () => {
     expect(prompt).not.toContain("late memory");
     expect(sessions.get(String(first.id), "hash")?.systemPrompt).toContain("You are v1.");
   });
+});
+
+describe("per-user MCP through runResponse", () => {
+  it("exposes mcp_* tools only when allowUserMcp is set and reloads servers between turns", async () => {
+    const { config, sessions, handoffs } = await setup();
+    const registry = new UserMcpRegistry(config.agentDir);
+    const fixture = join(import.meta.dir, "fixtures", "mcp-echo.mjs");
+    const run = (body: Record<string, unknown>) =>
+      runResponse({
+        config,
+        model,
+        requestedModel: "default",
+        userId: "alice",
+        userHash: "hash",
+        sessionStore: sessions,
+        handoffStore: handoffs,
+        agentIds: ["default"],
+        knownUsers: [],
+        mcpTools: [],
+        userMcpRegistry: registry,
+        body,
+        trace: "no",
+      });
+    const toolNames = () => {
+      const sent = captured.at(-1)?.tools as { function?: { name?: string } }[] | undefined;
+      return (sent ?? []).map((tool) => tool.function?.name ?? "");
+    };
+    try {
+      await run({ input: [{ type: "message", role: "user", content: "hi" }] });
+      expect(toolNames().some((name) => name.startsWith("server_mcp_"))).toBe(false);
+
+      config.allowUserMcp = true;
+      await run({ input: [{ type: "message", role: "user", content: "hi" }] });
+      expect(toolNames()).toContain("server_mcp_add");
+
+      await mcpAddTool(config.agentDir, "alice").execute("call_1", {
+        name: "fixture",
+        type: "stdio",
+        command: process.execPath,
+        args: [fixture],
+      });
+      await run({ input: [{ type: "message", role: "user", content: "next" }] });
+      expect(toolNames()).toContain("mcp__fixture_echo");
+    } finally {
+      await registry.close();
+    }
+  }, 20_000);
 });

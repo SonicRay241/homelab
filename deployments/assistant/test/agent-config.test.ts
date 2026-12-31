@@ -37,6 +37,8 @@ const BASE: AssistantConfig = {
   agentId: "default",
   allowedUsers: [],
   deniedUsers: [],
+  allowUserMcp: false,
+  userMcpAllowedUsers: [],
   otel: null,
   reasoningEffort: "off",
   allowedReasoningEfforts: [],

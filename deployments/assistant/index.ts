@@ -27,7 +27,7 @@ import {
 } from "./src/openai.ts";
 import { RequestError, runResponse } from "./src/runner.ts";
 import { SessionStore, sessionFile } from "./src/sessions.ts";
-import { loadAgentMcp, type McpAgentConnection } from "./src/mcp.ts";
+import { loadAgentMcp, UserMcpRegistry, type McpAgentConnection } from "./src/mcp.ts";
 import { createTelemetry, type RequestTelemetry } from "./src/telemetry.ts";
 import { parseTraceMode, type TraceMode } from "./src/trace.ts";
 
@@ -36,7 +36,11 @@ const telemetry = createTelemetry(baseConfig.otel);
 const agents = discoverAgents(baseConfig);
 const agentIds = agents.map((agent) => agent.id);
 const mcpConnections = new Map<string, McpAgentConnection>();
-for (const agent of agents) mcpConnections.set(agent.id, await loadAgentMcp(agent.dir));
+const userMcpRegistries = new Map<string, UserMcpRegistry>();
+for (const agent of agents) {
+  mcpConnections.set(agent.id, await loadAgentMcp(agent.dir));
+  userMcpRegistries.set(agent.id, new UserMcpRegistry(agent.dir));
+}
 const sessionStores = new Map(agents.map((agent) => [agent.id, new SessionStore(sessionFile(agent.config))]));
 const handoffStore = new HandoffStore(handoffFile(baseConfig));
 const infisical = createInfisicalClient(baseConfig.infisical);
@@ -181,6 +185,7 @@ function streamResponse(
         agentIds: allowedAgentIds,
         knownUsers,
         mcpTools,
+        userMcpRegistry: userMcpRegistries.get(agent.id),
         telemetry: requestTelemetry,
         body,
         trace,
@@ -220,6 +225,7 @@ function streamChatCompletion(
         agentIds: allowedAgentIds,
         knownUsers,
         mcpTools,
+        userMcpRegistry: userMcpRegistries.get(agent.id),
         telemetry: requestTelemetry,
         body,
         trace,
@@ -574,6 +580,7 @@ async function handleRequest(request: Request, url: URL, requestTelemetry: Reque
         agentIds: allowedAgentIds,
         knownUsers: registry.userIds().filter((id) => isUserAllowed(agent.config, id)),
         mcpTools,
+        userMcpRegistry: userMcpRegistries.get(agent.id),
         telemetry: requestTelemetry,
         body,
         trace,
@@ -621,6 +628,7 @@ async function shutdown(signal: string): Promise<void> {
   handoffStore.close();
   server.stop();
   await Promise.allSettled([...mcpConnections.values()].map((mcp) => mcp.close()));
+  await Promise.allSettled([...userMcpRegistries.values()].map((registry) => registry.close()));
   await telemetry.shutdown();
   process.exit(0);
 }

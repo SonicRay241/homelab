@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import type { AgentTool } from "@mariozechner/pi-agent-core";
 import { Type, type ImageContent, type TextContent } from "@mariozechner/pi-ai";
@@ -388,16 +388,16 @@ function createTool(
 }
 
 /**
- * Loads `<agentDir>/mcp.json` (or `.mcp.json`) and connects enabled servers.
+ * Loads the MCP config in one directory (`mcp.json` or `.mcp.json`) and connects enabled servers.
  * Connection failures are logged and skipped; the agent still starts.
  */
-export async function loadAgentMcp(agentDir: string): Promise<McpAgentConnection> {
-  const file = mcpConfigFile(agentDir);
+export async function loadMcpFromDir(dir: string): Promise<McpAgentConnection> {
+  const file = mcpConfigFile(dir);
   if (!file) return emptyConnection();
 
   let config: McpConfig;
   try {
-    config = parseMcpConfig(JSON.parse(readFileSync(file, "utf8")), file, agentDir);
+    config = parseMcpConfig(JSON.parse(readFileSync(file, "utf8")), file, dir);
   } catch (error) {
     console.error(`[mcp] ${file}: ${errorMessage(error)}`);
     return emptyConnection();
@@ -407,7 +407,7 @@ export async function loadAgentMcp(agentDir: string): Promise<McpAgentConnection
   const tools: AgentTool[] = [];
   const servers: string[] = [];
   const used = new Set<string>();
-  const agent = agentDir.split(/[\\/]/).pop() || agentDir;
+  const agent = dir.split(/[\\/]/).pop() || dir;
 
   for (const server of config.servers) {
     if (!isEnabled(config, server)) continue;
@@ -439,4 +439,194 @@ export async function loadAgentMcp(agentDir: string): Promise<McpAgentConnection
       await Promise.allSettled(clients.map((client) => client.close()));
     },
   };
+}
+
+/** Loads the agent-wide MCP servers from `<agentDir>/mcp.json`. */
+export function loadAgentMcp(agentDir: string): Promise<McpAgentConnection> {
+  return loadMcpFromDir(agentDir);
+}
+
+const McpListParams = Type.Object({});
+
+const McpAddParams = Type.Object({
+  name: Type.String({ description: "Server name; tools become mcp__<name>_<tool>" }),
+  type: Type.Optional(Type.Union([Type.Literal("stdio"), Type.Literal("http"), Type.Literal("sse")])),
+  command: Type.Optional(Type.String({ description: "stdio command, e.g. npx" })),
+  args: Type.Optional(Type.Array(Type.String(), { description: "stdio arguments" })),
+  env: Type.Optional(Type.Record(Type.String(), Type.String(), { description: "stdio environment variables" })),
+  cwd: Type.Optional(Type.String({ description: "stdio working directory (relative to the user MCP dir)" })),
+  url: Type.Optional(Type.String({ description: "http/sse URL" })),
+  headers: Type.Optional(Type.Record(Type.String(), Type.String(), { description: "http/sse request headers" })),
+  timeout: Type.Optional(Type.Number({ description: "Request timeout in ms (default 30000; 0 disables)" })),
+  enabled: Type.Optional(Type.Boolean()),
+});
+
+const McpRemoveParams = Type.Object({
+  name: Type.String({ description: "Server name to remove" }),
+});
+
+function mcpText(value: unknown) {
+  return { content: [{ type: "text" as const, text: JSON.stringify(value) }], details: {} };
+}
+
+/** Lists, adds, and removes servers in this user's own MCP config. */
+export function mcpListTool(agentDir: string, userId: string): AgentTool<typeof McpListParams> {
+  return {
+    name: "mcp_list",
+    label: "MCP List",
+    description: "List this user's MCP servers. Changes take effect in new conversations.",
+    parameters: McpListParams,
+    execute: async () => {
+      const config = readUserMcpConfig(agentDir, userId);
+      return mcpText({
+        servers: config.servers.map((server) => ({
+          name: server.name,
+          type: server.type,
+          enabled: isEnabled(config, server),
+        })),
+        disabledServers: [...config.disabled],
+        enabledServers: [...config.enabled],
+      });
+    },
+  };
+}
+
+export function mcpAddTool(agentDir: string, userId: string): AgentTool<typeof McpAddParams> {
+  return {
+    name: "mcp_add",
+    label: "MCP Add",
+    description:
+      "Add or replace a server in this user's MCP config (stdio, http, or sse). " +
+      "New tools become available in new conversations; restart is not needed.",
+    parameters: McpAddParams,
+    execute: async (_id, params) => {
+      const config = readUserMcpConfig(agentDir, userId);
+      const entry: Record<string, unknown> = {};
+      if (params.type !== undefined) entry.type = params.type;
+      if (params.command !== undefined) entry.command = params.command;
+      if (params.args !== undefined) entry.args = params.args;
+      if (params.env !== undefined) entry.env = params.env;
+      if (params.cwd !== undefined) entry.cwd = params.cwd;
+      if (params.url !== undefined) entry.url = params.url;
+      if (params.headers !== undefined) entry.headers = params.headers;
+      if (params.timeout !== undefined) entry.timeout = params.timeout;
+      if (params.enabled !== undefined) entry.enabled = params.enabled;
+      const name = params.name.trim();
+      // Validate through the same parser the loader uses so bad configs fail here, not at connect.
+      const parsed = parseMcpConfig({ mcpServers: { [name]: entry } }, "user mcp.json", userMcpDir(agentDir, userId));
+      const server = parsed.servers[0]!;
+      const next: McpConfig = {
+        servers: [...config.servers.filter((existing) => existing.name !== name), server],
+        disabled: config.disabled,
+        enabled: config.enabled,
+      };
+      writeUserMcpConfig(agentDir, userId, next);
+      return mcpText({ success: true, server: { name: server.name, type: server.type } });
+    },
+  };
+}
+
+export function mcpRemoveTool(agentDir: string, userId: string): AgentTool<typeof McpRemoveParams> {
+  return {
+    name: "mcp_remove",
+    label: "MCP Remove",
+    description: "Remove a server from this user's MCP config. Takes effect in new conversations.",
+    parameters: McpRemoveParams,
+    execute: async (_id, params) => {
+      const config = readUserMcpConfig(agentDir, userId);
+      const name = params.name.trim();
+      const servers = config.servers.filter((server) => server.name !== name);
+      const removed = servers.length !== config.servers.length;
+      const disabled = new Set([...config.disabled].filter((entry) => entry !== name));
+      const enabled = new Set([...config.enabled].filter((entry) => entry !== name));
+      if (removed || disabled.size !== config.disabled.size || enabled.size !== config.enabled.size) {
+        writeUserMcpConfig(agentDir, userId, { servers, disabled, enabled });
+      }
+      return mcpText({ success: removed, name });
+    },
+  };
+}
+
+interface UserMcpEntry {
+  signature: string;
+  connection: McpAgentConnection;
+}
+
+/**
+ * Per-user MCP tools for one agent. Re-reads the user's `mcp.json` on every request
+ * (cheap signature check) and reconnects only when the file changed, so servers added
+ * or removed with the mcp_* tools show up in the next conversation turn.
+ */
+export class UserMcpRegistry {
+  private readonly entries = new Map<string, UserMcpEntry>();
+  private readonly pending = new Map<string, Promise<AgentTool[]>>();
+
+  constructor(private readonly agentDir: string) {}
+
+  async toolsFor(userId: string): Promise<AgentTool[]> {
+    const file = userMcpConfigFile(this.agentDir, userId);
+    const signature = existsSync(file) ? readFileSync(file, "utf8") : "";
+    const entry = this.entries.get(userId);
+    if (entry && entry.signature === signature) return entry.connection.tools;
+    const inflight = this.pending.get(userId);
+    if (inflight) return inflight;
+    const load = (async () => {
+      const previous = this.entries.get(userId);
+      this.entries.delete(userId);
+      if (previous) await previous.connection.close();
+      if (!signature) return [];
+      const connection = await loadMcpFromDir(userMcpDir(this.agentDir, userId));
+      this.entries.set(userId, { signature, connection });
+      return connection.tools;
+    })();
+    this.pending.set(userId, load);
+    try {
+      return await load;
+    } finally {
+      this.pending.delete(userId);
+    }
+  }
+
+  async close(): Promise<void> {
+    const entries = [...this.entries.values()];
+    this.entries.clear();
+    await Promise.allSettled(entries.map((entry) => entry.connection.close()));
+  }
+}
+
+/** Per-user MCP config lives beside that user's memory and skills. */
+export function userMcpDir(agentDir: string, userId: string): string {
+  return join(agentDir, "users", userId, "mcp");
+}
+
+export function userMcpConfigFile(agentDir: string, userId: string): string {
+  return join(userMcpDir(agentDir, userId), "mcp.json");
+}
+
+/** Reads one user's MCP config, validating it without connecting. */
+export function readUserMcpConfig(agentDir: string, userId: string): McpConfig {
+  const file = userMcpConfigFile(agentDir, userId);
+  if (!existsSync(file)) return { servers: [], disabled: new Set(), enabled: new Set() };
+  return parseMcpConfig(JSON.parse(readFileSync(file, "utf8")), file, userMcpDir(agentDir, userId));
+}
+
+/** Writes one user's MCP config back to disk, creating the directory when needed. */
+export function writeUserMcpConfig(agentDir: string, userId: string, config: McpConfig): void {
+  const dir = userMcpDir(agentDir, userId);
+  mkdirSync(dir, { recursive: true });
+  const servers: Record<string, unknown> = {};
+  for (const server of config.servers) {
+    const entry: Record<string, unknown> = { type: server.type, enabled: server.enabled, timeout: server.timeout };
+    if (server.command !== undefined) entry.command = server.command;
+    if (server.args !== undefined) entry.args = server.args;
+    if (server.env !== undefined) entry.env = server.env;
+    if (server.cwd !== undefined) entry.cwd = server.cwd;
+    if (server.url !== undefined) entry.url = server.url;
+    if (server.headers !== undefined) entry.headers = server.headers;
+    servers[server.name] = entry;
+  }
+  const payload: Record<string, unknown> = { mcpServers: servers };
+  if (config.disabled.size) payload.disabledServers = [...config.disabled];
+  if (config.enabled.size) payload.enabledServers = [...config.enabled];
+  writeFileSync(userMcpConfigFile(agentDir, userId), `${JSON.stringify(payload, null, 2)}\n`, "utf8");
 }

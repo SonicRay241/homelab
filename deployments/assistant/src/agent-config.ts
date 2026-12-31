@@ -26,6 +26,8 @@ const ALLOWED_KEYS = new Set([
   "userLimit",
   "allowedUsers",
   "deniedUsers",
+  "allowUserMcp",
+  "userMcpAllowedUsers",
   "reasoningEffort",
   "allowedReasoningEfforts",
 ]);
@@ -49,6 +51,8 @@ export interface AgentOverrides {
   userLimit?: number;
   allowedUsers?: string[];
   deniedUsers?: string[];
+  allowUserMcp?: boolean;
+  userMcpAllowedUsers?: string[];
   reasoningEffort?: ReasoningEffort;
   allowedReasoningEfforts?: ReasoningEffort[];
 }
@@ -164,6 +168,10 @@ export function loadAgentOverrides(agentDir: string): AgentOverrides {
   if ("userLimit" in parsed) overrides.userLimit = positiveInteger(parsed.userLimit, "userLimit", file);
   if ("allowedUsers" in parsed) overrides.allowedUsers = userList(parsed.allowedUsers, "allowedUsers", file);
   if ("deniedUsers" in parsed) overrides.deniedUsers = userList(parsed.deniedUsers, "deniedUsers", file);
+  if ("allowUserMcp" in parsed) overrides.allowUserMcp = booleanValue(parsed.allowUserMcp, "allowUserMcp", file);
+  if ("userMcpAllowedUsers" in parsed) {
+    overrides.userMcpAllowedUsers = userList(parsed.userMcpAllowedUsers, "userMcpAllowedUsers", file);
+  }
   if ("reasoningEffort" in parsed) {
     overrides.reasoningEffort = reasoningEffortValue(parsed.reasoningEffort, "reasoningEffort", file);
   }
@@ -199,6 +207,8 @@ export function applyAgentOverrides(config: AssistantConfig, overrides: AgentOve
     },
     allowedUsers: overrides.allowedUsers ?? config.allowedUsers,
     deniedUsers: overrides.deniedUsers ?? config.deniedUsers,
+    allowUserMcp: overrides.allowUserMcp ?? config.allowUserMcp,
+    userMcpAllowedUsers: overrides.userMcpAllowedUsers ?? config.userMcpAllowedUsers,
     reasoningEffort: overrides.reasoningEffort ?? config.reasoningEffort,
     allowedReasoningEfforts: overrides.allowedReasoningEfforts ?? config.allowedReasoningEfforts,
     // A model override replaces the advertised list; env aliases belong to the default model.
