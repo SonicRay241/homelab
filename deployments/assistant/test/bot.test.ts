@@ -700,7 +700,7 @@ describe("hybrid context", () => {
     fake.inject(message({ id: "m2", authorId: "u1", text: "again" }));
     await fake.waitForSends(2);
     expect(stub.requests[1]?.previous_response_id).toBeUndefined();
-    expect(new BotStateStore(cfg.stateFile).lastResponse("c1")).toBeNull();
+    expect(new BotStateStore(cfg.stateFile).lastResponse("c1", "bot")).toBeNull();
     await runtime.stop();
   });
 
@@ -714,7 +714,64 @@ describe("hybrid context", () => {
     fake.inject(message({ id: "m1", authorId: "u1", text: "hi" }));
     await fake.waitForSends(1);
     expect(stub.requests[0]?.store).toBe(true);
-    expect(new BotStateStore(cfg.stateFile).lastResponse("c1")).toBe("resp_1");
+    expect(new BotStateStore(cfg.stateFile).lastResponse("c1", "alice")).toBe("resp_1");
+    await runtime.stop();
+  });
+});
+
+describe("conversation chain identity scoping", () => {
+  it("does not continue another user's chain in the same chat", async () => {
+    const cfg = await tempConfig();
+    const store = new BotStateStore(cfg.stateFile);
+    store.link("u1", "alice");
+    store.link("u2", "bob");
+    store.setLastResponse("c1", "alice", "resp_alice");
+    const stub = stubAgent([{ id: "resp_bob", output: decide("reply", { text: "ok" }) }]);
+    const fake = fakeAdapter();
+    const runtime = createBotRuntime(cfg, fake.adapter);
+    await runtime.start();
+    fake.inject(message({ id: "m1", authorId: "u2", chatId: "c1" }));
+    await fake.waitForSends(1);
+
+    // bob must not inherit the chain alice minted under her own user hash.
+    expect(stub.requests[0]?.previous_response_id).toBeUndefined();
+    expect(stub.headers[0]?.["x-pi-bot-user"]).toBe("bob");
+    await runtime.stop();
+  });
+
+  it("drops a stale chain and retries once on 404", async () => {
+    const cfg = await tempConfig();
+    const store = new BotStateStore(cfg.stateFile);
+    store.link("u1", "Ray");
+    // Left over from before identity scoping, or from a reset server database.
+    store.setLastResponse("c1", "Ray", "resp_stale");
+    const requests: Record<string, unknown>[] = [];
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      requests.push(body);
+      if (body.previous_response_id === "resp_stale") {
+        return new Response(
+          JSON.stringify({ error: { message: 'Unknown previous_response_id "resp_stale"', code: "not_found" } }),
+          { status: 404 },
+        );
+      }
+      return new Response(JSON.stringify({ id: "resp_fresh", output: decide("reply", { text: "recovered" }) }), {
+        status: 200,
+      });
+    }) as unknown as typeof fetch;
+
+    const fake = fakeAdapter();
+    const runtime = createBotRuntime(cfg, fake.adapter);
+    await runtime.start();
+    fake.inject(message({ id: "m1", authorId: "u1", chatId: "c1" }));
+    await fake.waitForSends(1);
+
+    expect(requests).toHaveLength(2);
+    expect(requests[0]?.previous_response_id).toBe("resp_stale");
+    expect(requests[1]?.previous_response_id).toBeUndefined();
+    expect(fake.sent[0]?.message.text).toBe("recovered");
+    // The stale id was replaced with the fresh one on disk.
+    expect(new BotStateStore(cfg.stateFile).lastResponse("c1", "Ray")).toBe("resp_fresh");
     await runtime.stop();
   });
 });
@@ -761,7 +818,7 @@ describe("bot state store", () => {
     store.allowUser("u1");
     store.allowUser("u2", "g1");
     store.setConversationKey("c1", "shared");
-    store.setLastResponse("shared", "resp_1");
+    store.setLastResponse("shared", "alice", "resp_1");
 
     const reopened = new BotStateStore(file);
     expect(reopened.linkedUser("u1")).toBe("alice");
@@ -769,7 +826,7 @@ describe("bot state store", () => {
     expect(reopened.isAllowed("u2")).toBe(false);
     expect(reopened.isAllowed("u2", "g1")).toBe(true);
     expect(reopened.chat("c1").conversationKey).toBe("shared");
-    expect(reopened.lastResponse("shared")).toBe("resp_1");
+    expect(reopened.lastResponse("shared", "alice")).toBe("resp_1");
     expect(reopened.denyUser("u1")).toBe(true);
     expect(reopened.unlink("u1")).toBe(true);
   });
@@ -784,11 +841,13 @@ describe("bot state store", () => {
     const store = new BotStateStore(await tempStateFile());
     store.setConversationKey("c1", "shared");
     store.setConversationKey("c2", "shared");
-    store.setLastResponse("shared", "resp_9");
+    store.setLastResponse("shared", "alice", "resp_9");
     // Both chats point at the same conversation, so they share its chain.
     expect(store.chat("c1").conversationKey).toBe("shared");
     expect(store.chat("c2").conversationKey).toBe("shared");
-    expect(store.lastResponse("shared")).toBe("resp_9");
+    expect(store.lastResponse("shared", "alice")).toBe("resp_9");
+    // Another identity in the same conversation does not inherit alice's chain.
+    expect(store.lastResponse("shared", "bob")).toBeNull();
   });
 });
 

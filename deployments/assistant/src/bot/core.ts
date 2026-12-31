@@ -261,9 +261,13 @@ export function createBotRuntime(config: BotConfig, adapter: BotAdapter, options
           .join("\n")}`
       : "";
 
-    // Mapped users keep a per-conversation response chain; unmapped use a temp chat.
-    // Temp chat for unmapped users: no persisted conversation chain at all.
-    let previousResponseId = mapped ? (store.lastResponse(chatState.conversationKey) ?? undefined) : undefined;
+    // Mapped users keep a per-conversation response chain, scoped by the pi user
+    // they act as (the API stores responses per user). Unmapped users are a temp
+    // chat: no persisted chain at all.
+    const actingUser = linkedUser ?? "bot";
+    let previousResponseId = mapped
+      ? (store.lastResponse(chatState.conversationKey, actingUser) ?? undefined)
+      : undefined;
     const recentNote = recentContextNote(context.recent);
     const promptText =
       `[bot ${config.mode} chat ${chatId} conversation ${chatState.conversationKey}] ` +
@@ -307,24 +311,35 @@ export function createBotRuntime(config: BotConfig, adapter: BotAdapter, options
             content: `[steering] New messages in this chat while you work:\n${steering.join("\n")}`,
           });
         }
-        const response = await fetch(`${config.apiUrl}/v1/responses`, {
-          method: "POST",
-          headers: {
-            authorization: `Bearer ${config.apiKey}`,
-            "content-type": "application/json",
-            ...(linkedUser ? { [BOT_USER_HEADER]: linkedUser } : {}),
-          },
-          body: JSON.stringify({
-            model: config.agent,
-            input,
-            tools: botToolDescriptors(tools),
-            stream: false,
-            // Temp chat for unmapped users: nothing is persisted server-side.
-            store: mapped,
-            instructions: botInstructions(config.mode, chatId, chatState.conversationKey),
-            ...(previousResponseId ? { previous_response_id: previousResponseId } : {}),
-          }),
-        });
+        const ask = async (): Promise<Response> => {
+          const response = await fetch(`${config.apiUrl}/v1/responses`, {
+            method: "POST",
+            headers: {
+              authorization: `Bearer ${config.apiKey}`,
+              "content-type": "application/json",
+              ...(linkedUser ? { [BOT_USER_HEADER]: linkedUser } : {}),
+            },
+            body: JSON.stringify({
+              model: config.agent,
+              input,
+              tools: botToolDescriptors(tools),
+              stream: false,
+              // Temp chat for unmapped users: nothing is persisted server-side.
+              store: mapped,
+              instructions: botInstructions(config.mode, chatId, chatState.conversationKey),
+              ...(previousResponseId ? { previous_response_id: previousResponseId } : {}),
+            }),
+          });
+          // A stored chain can go stale (server database reset, identity change,
+          // deleted conversation). Drop it and retry once as a fresh turn.
+          if (response.status === 404 && previousResponseId) {
+            previousResponseId = undefined;
+            store.setLastResponse(chatState.conversationKey, actingUser, null);
+            return ask();
+          }
+          return response;
+        };
+        const response = await ask();
         if (!response.ok) {
           const body = await response.text().catch(() => "");
           throw new Error(`agent API ${response.status}: ${clipText(body, 300)}`);
@@ -332,7 +347,7 @@ export function createBotRuntime(config: BotConfig, adapter: BotAdapter, options
         const data: unknown = await response.json();
         if (mapped && isRecord(data) && typeof data.id === "string") {
           previousResponseId = data.id;
-          store.setLastResponse(chatState.conversationKey, data.id);
+          store.setLastResponse(chatState.conversationKey, actingUser, data.id);
         }
         const { text, calls } = parseResponse(data);
         if (text.trim()) lastText = text;

@@ -18,8 +18,12 @@ export interface BotStateData {
   links: Record<string, string>;
   allow: Allowlist;
   chats: Record<string, ChatState>;
-  /** Last response id per conversation key, used for continuity across turns. */
-  conversations: Record<string, string>;
+  /**
+   * Continuity chains: pi user id -> conversation key -> last response id.
+   * Scoped by identity because the API stores responses per user hash; a chain
+   * minted by one user is not resolvable for another, or for the bot account.
+   */
+  conversations: Record<string, Record<string, string>>;
 }
 
 function emptyState(): BotStateData {
@@ -55,13 +59,24 @@ function normalize(raw: unknown): BotStateData {
       };
       // Legacy shape stored the chain on the chat itself.
       if (typeof chat.lastResponseId === "string" && chat.lastResponseId) {
-        state.conversations[state.chats[chatId]!.conversationKey] = chat.lastResponseId;
+        const key = state.chats[chatId]!.conversationKey;
+        state.conversations.bot = { ...(state.conversations.bot ?? {}), [key]: chat.lastResponseId };
       }
     }
   }
   if (record.conversations && typeof record.conversations === "object" && !Array.isArray(record.conversations)) {
     for (const [key, value] of Object.entries(record.conversations)) {
-      if (typeof value === "string" && value) state.conversations[key] = value;
+      if (typeof value === "string" && value) {
+        // Legacy flat shape: chains minted before identity scoping belonged to the bot account.
+        state.conversations.bot = { ...(state.conversations.bot ?? {}), [key]: value };
+        continue;
+      }
+      if (!value || typeof value !== "object" || Array.isArray(value)) continue;
+      const chains: Record<string, string> = {};
+      for (const [conversationKey, responseId] of Object.entries(value)) {
+        if (typeof responseId === "string" && responseId) chains[conversationKey] = responseId;
+      }
+      if (Object.keys(chains).length) state.conversations[key] = chains;
     }
   }
   return state;
@@ -159,28 +174,34 @@ export class BotStateStore {
     return this.state.chats[chatId] ?? { conversationKey: chatId };
   }
 
+  /**
+   * Points a chat at a conversation key, carrying over the chain this chat
+   * already had for every identity that owned one, so joining a key keeps its
+   * context instead of starting from nothing.
+   */
   setConversationKey(chatId: string, conversationKey: string): void {
     const previousKey = this.chat(chatId).conversationKey;
     this.state.chats[chatId] = { conversationKey };
-    // Joining a key adopts the chain this chat already had, so a shared key
-    // carries context across chats instead of starting from nothing.
     if (previousKey !== conversationKey) {
-      const chain = this.lastResponse(previousKey);
-      if (chain && !this.state.conversations[conversationKey]) {
-        this.state.conversations[conversationKey] = chain;
+      for (const chains of Object.values(this.state.conversations)) {
+        const chain = chains[previousKey];
+        if (chain && !chains[conversationKey]) chains[conversationKey] = chain;
       }
     }
     this.save();
   }
 
-  /** Last response id of a conversation key, used to continue its chain. */
-  lastResponse(conversationKey: string): string | null {
-    return this.state.conversations[conversationKey] ?? null;
+  /** Last response id for an identity in a conversation key, used to continue its chain. */
+  lastResponse(conversationKey: string, userId: string): string | null {
+    return this.state.conversations[userId]?.[conversationKey] ?? null;
   }
 
-  setLastResponse(conversationKey: string, responseId: string | null): void {
-    if (responseId) this.state.conversations[conversationKey] = responseId;
-    else delete this.state.conversations[conversationKey];
+  setLastResponse(conversationKey: string, userId: string, responseId: string | null): void {
+    const chains = this.state.conversations[userId] ?? {};
+    if (responseId) chains[conversationKey] = responseId;
+    else delete chains[conversationKey];
+    if (Object.keys(chains).length) this.state.conversations[userId] = chains;
+    else delete this.state.conversations[userId];
     this.save();
   }
 }
