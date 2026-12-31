@@ -45,6 +45,8 @@ function baseConfig(agentsDir: string, agentDir: string): AssistantConfig {
     agentId: "default",
     allowedUsers: [],
     deniedUsers: [],
+    allowUserMcp: false,
+    userMcpAllowedUsers: [],
     otel: null,
     reasoningEffort: "off",
     allowedReasoningEfforts: [],

@@ -11,6 +11,7 @@ import {
   type ToolCall,
 } from "@mariozechner/pi-ai";
 import {
+  isUserMcpAllowed,
   normalizeReasoningEffort,
   piThinkingLevel,
   REASONING_EFFORTS,
@@ -48,6 +49,7 @@ import {
   skillWriteTool,
 } from "./tools.ts";
 import { createWorkspaceTools, WORKSPACE_INSTRUCTIONS, workspaceDirectory } from "./workspace.ts";
+import { mcpAddTool, mcpListTool, mcpRemoveTool, type UserMcpRegistry } from "./mcp.ts";
 import {
   collectToolNames,
   convertInput,
@@ -230,6 +232,8 @@ export interface RunOptions {
   knownUsers: string[];
   /** MCP tools loaded for this agent at startup. */
   mcpTools: AgentTool[];
+  /** Per-user MCP servers; re-read per turn so mcp_* changes apply to new conversations. */
+  userMcpRegistry?: UserMcpRegistry;
   body: Record<string, unknown>;
   /** Chat clients replay the transcript; store only the new suffix against a stored prefix. */
   replay?: boolean;
@@ -691,6 +695,20 @@ export async function runResponse(options: RunOptions): Promise<Record<string, u
   const scope = { userId, userHash, agent: config.agentId };
   const skills = new SkillStore(skillDirectory(config, userId));
   const handoffTranscript = messagesToSearchText(contextMessages.slice(-20)).slice(-20_000);
+  const userMcpTools: AgentTool[] = [];
+  if (options.userMcpRegistry && isUserMcpAllowed(config, userId)) {
+    const userDir = config.agentDir;
+    userMcpTools.push(
+      namespaceServerTool(mcpListTool(userDir, userId)),
+      namespaceServerTool(mcpAddTool(userDir, userId)),
+      namespaceServerTool(mcpRemoveTool(userDir, userId)),
+    );
+    try {
+      userMcpTools.push(...(await options.userMcpRegistry.toolsFor(userId)));
+    } catch (error) {
+      console.error(`[mcp] user=${userId} agent=${config.agentId}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
   const serverTools: AgentTool[] = [
     namespaceServerTool(memoryTool(new MemoryStore(memoryDirectory(config, userId), config.memoryLimits))),
     namespaceServerTool(sessionSearchTool(sessionStore, userHash)),
@@ -714,6 +732,7 @@ export async function runResponse(options: RunOptions): Promise<Record<string, u
     namespaceServerTool(skillImportTool(skills, handoffStore, scope)),
     ...createWorkspaceTools(workspaceDirectory(config, userHash)).map((tool) => namespaceServerTool(tool)),
     ...options.mcpTools,
+    ...userMcpTools,
   ];
   const clientToolNames = new Set(normalized.clientTools.map((tool) => tool.name));
   const tools: AgentTool[] = [...serverTools, ...normalized.clientTools.map(clientToolStub)];

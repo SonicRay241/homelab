@@ -218,6 +218,20 @@ Each agent can expose tools from one or more MCP servers in
 - OAuth MCP auth is not implemented; use static `headers` or `env` for credentials.
 - `mcp.json`/`.mcp.json` are gitignored; commit `mcp.example.json` instead.
 
+### Per-user MCP
+
+Users can have their own MCP servers in `BASEDIR/agent/<agent>/users/<user>/mcp/mcp.json`
+(same JSON shape, gitignored). This is off by default: set `allowUserMcp: true` in the agent's
+`config.yaml`, and optionally restrict who may use it with `userMcpAllowedUsers` (empty means every
+user allowed to use the agent).
+
+- When allowed, the model gets `server_mcp_list`, `server_mcp_add`, and `server_mcp_remove` to
+  manage that user's own servers. Adding `http`/`sse` entries takes `url` and `headers`, so per-user
+  auth tokens live in the user's own file rather than shared config.
+- The user's config is re-read on each request; servers added or removed appear on the next turn
+  (new conversations included) without restarting the assistant. Only changed files reconnect.
+- Per-user servers are namespaced separately per user and never shown to other users.
+
 ## Agent CLI
 
 `bun run cli.ts` (or `bun run cli`, `bun run agent`) manages agent directories under `BASEDIR`:

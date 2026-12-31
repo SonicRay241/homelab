@@ -73,6 +73,10 @@ export interface AssistantConfig {
   allowedUsers: string[];
   /** These user ids are always denied this agent. */
   deniedUsers: string[];
+  /** Whether users may add their own MCP servers under `users/<user>/mcp.json`. */
+  allowUserMcp: boolean;
+  /** User ids allowed per-user MCP; empty allows every user of the agent. */
+  userMcpAllowedUsers: string[];
   infisical: InfisicalConfig;
   otel: OtelConfig | null;
   refreshMs: number;
@@ -98,6 +102,16 @@ export function isUserAllowed(
 ): boolean {
   if (config.deniedUsers.includes(userId)) return false;
   return config.allowedUsers.length === 0 || config.allowedUsers.includes(userId);
+}
+
+/** Per-user MCP is off unless `allowUserMcp` is on; an empty allowlist then allows every user of the agent. */
+export function isUserMcpAllowed(
+  config: Pick<AssistantConfig, "allowUserMcp" | "userMcpAllowedUsers" | "allowedUsers" | "deniedUsers">,
+  userId: string,
+): boolean {
+  if (!config.allowUserMcp || !isUserAllowed(config, userId)) return false;
+  if (config.deniedUsers.includes(userId)) return false;
+  return config.userMcpAllowedUsers.length === 0 || config.userMcpAllowedUsers.includes(userId);
 }
 
 function asBool(value: string | undefined): boolean {
@@ -283,6 +297,8 @@ export function loadConfig(): AssistantConfig {
     agentId,
     allowedUsers: [],
     deniedUsers: [],
+    allowUserMcp: false,
+    userMcpAllowedUsers: [],
     otel: loadOtelConfig(),
     reasoningEffort: reasoningEffortEnv(),
     allowedReasoningEfforts: [],
