@@ -13,6 +13,8 @@ const MAX_PROGRESS_CHARS = 280;
 const MAX_ROUNDS = 16;
 /** Remember this many handled message ids per chat for replay suppression. */
 const MAX_HANDLED_IDS_PER_CHAT = 200;
+/** How long a finished turn waits for follow-up messages before merging them into one prompt. */
+const QUEUE_DEBOUNCE_MS = 1_500;
 /** Discord's typing indicator expires after ~10s, so it is renewed just under that. */
 const TYPING_RENEW_MS = 8_000;
 
@@ -183,6 +185,7 @@ export interface BotRuntimeOptions {
 export function createBotRuntime(config: BotConfig, adapter: BotAdapter, options: BotRuntimeOptions = {}): BotRuntime {
   const active = new Map<string, ActiveTurn>();
   const queue = new Map<string, BotMessage[]>();
+  const drainTimers = new Map<string, Timer>();
   const store = new BotStateStore(config.stateFile);
   let turnCounter = 0;
   /** Handled message ids per chat, so a gateway replay cannot run one message twice. */
@@ -330,14 +333,37 @@ export function createBotRuntime(config: BotConfig, adapter: BotAdapter, options
   };
 
   /** Errors thrown before a turn's own try block must not vanish as unhandled rejections. */
-  const startTurn = (message: BotMessage): void => {
-    void runTurn(message).catch((error: unknown) => {
+  const startTurn = (message: BotMessage, merged: BotMessage[] = []): void => {
+    void runTurn(message, merged).catch((error: unknown) => {
       console.error(`[bot:${config.mode}] turn crashed before reaching the agent: ${String(error)}`);
     });
   };
 
+  /**
+   * Drains queued messages for a chat once the burst settles, so messages that
+   * arrived during the previous turn become one prompt with one reply instead
+   * of one turn each. The newest message is the trigger (its id carries the
+   * reaction and reply link); the earlier ones are attached to its prompt.
+   */
+  const scheduleDrain = (chatId: string): void => {
+    if (!queue.get(chatId)?.length) {
+      queue.delete(chatId);
+      return;
+    }
+    const timer = setTimeout(() => {
+      drainTimers.delete(chatId);
+      const pending = queue.get(chatId) ?? [];
+      queue.delete(chatId);
+      if (!pending.length) return;
+      const trigger = pending[pending.length - 1]!;
+      void startTurn(trigger, pending.slice(0, -1));
+    }, QUEUE_DEBOUNCE_MS);
+    timer.unref?.();
+    drainTimers.set(chatId, timer);
+  };
+
   /** Runs one queued message as a bot turn against the main API. */
-  const runTurn = async (message: BotMessage): Promise<void> => {
+  const runTurn = async (message: BotMessage, merged: BotMessage[] = []): Promise<void> => {
     const chatId = message.chatId;
     const chatState = store.chat(chatId);
     // Unmapped whitelisted users run as a temp chat: no persisted chain.
@@ -408,7 +434,13 @@ export function createBotRuntime(config: BotConfig, adapter: BotAdapter, options
     const recentNote = recentContextNote(context.recent.filter((entry) => !windowIds.has(entry.id)));
     const promptText =
       `[bot ${config.mode} chat ${chatId} conversation ${chatState.conversationKey}] ` +
-      `${message.authorName} (${message.authorId}) wrote:\n${message.text}\n\n` +
+      `${message.authorName} (${message.authorId}) wrote:\n${message.text}\n` +
+      (merged.length
+        ? `\nAlso sent in this chat while you were busy (oldest first), answer them together:\n${merged
+            .map((entry) => `${entry.authorName} (${entry.authorId}): ${entry.text}`)
+            .join("\n")}\n`
+        : "") +
+      "\n" +
       `Channel conversation from the last ${hoursLabel(config.contextHours)} (oldest first):\n${describeChat(context.window)}` +
       (recentNote ? `\n\n${recentNote}` : "") +
       (recentImageCount ? `\n\n[images] ${recentImageCount} recent message(s) in this channel carry images; fetch them with bot_history to see their file paths.` : "") +
@@ -531,9 +563,7 @@ export function createBotRuntime(config: BotConfig, adapter: BotAdapter, options
         // Keep steering that never reached the model ahead of newer queued messages.
         queue.set(chatId, [...turn.steering, ...(queue.get(chatId) ?? [])]);
       }
-      const next = queue.get(chatId)?.shift();
-      if (next) void startTurn(next);
-      else queue.delete(chatId);
+      scheduleDrain(chatId);
     }
   };
 
@@ -585,6 +615,8 @@ export function createBotRuntime(config: BotConfig, adapter: BotAdapter, options
     stop: async () => {
       for (const turn of active.values()) turn.aborted = true;
       active.clear();
+      for (const timer of drainTimers.values()) clearTimeout(timer);
+      drainTimers.clear();
       await adapter.stop();
     },
   };

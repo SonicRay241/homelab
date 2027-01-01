@@ -515,6 +515,47 @@ describe("status reactions", () => {
   });
 });
 
+describe("queued follow-ups", () => {
+  it("merges messages that arrived mid-turn into one follow-up prompt", async () => {
+    const cfg = await tempConfig();
+    const requests: Record<string, unknown>[] = [];
+    const { promise: releaseFirst, resolve: release } = Promise.withResolvers<void>();
+    let round = 0;
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+      requests.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+      round++;
+      if (round === 1) {
+        await releaseFirst;
+        return new Response(JSON.stringify({ id: "resp_1", output: decide("reply", { text: "first" }) }), {
+          status: 200,
+        });
+      }
+      return new Response(JSON.stringify({ id: `resp_${round}`, output: decide("reply", { text: "together" }) }), {
+        status: 200,
+      });
+    }) as typeof fetch;
+
+    const fake = fakeAdapter();
+    const runtime = createBotRuntime(cfg, fake.adapter);
+    await runtime.start();
+    fake.inject(message({ id: "m1", text: "first question" }));
+    while (requests.length === 0) await Promise.resolve();
+    fake.inject(message({ id: "m2", text: "second question" }));
+    fake.inject(message({ id: "m3", text: "third question" }));
+    release();
+    await fake.waitForSends(2);
+
+    // One follow-up turn for both queued messages, not one turn each.
+    expect(requests).toHaveLength(2);
+    const prompt = String((requests[1]?.input as { content: string }[])[0]?.content);
+    expect(prompt).toContain("second question");
+    expect(prompt).toContain("third question");
+    // The newest message is the trigger, so the reply threads under it.
+    expect(fake.sent[1]?.message.replyTo).toBe("m3");
+    await runtime.stop();
+  });
+});
+
 describe("message replay", () => {
   it("ignores a message id that already ran a turn", async () => {
     const cfg = await tempConfig();
