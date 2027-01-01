@@ -132,6 +132,8 @@ async function setup(): Promise<{ config: AssistantConfig; sessions: SessionStor
     allowAgentMcp: false,
     agentMcpAllowedUsers: [],
     userMcpAllowedUsers: [],
+    agentsAllowlist: [],
+    toolScope: { shell: "high", allow: [], deny: [], mcpDeny: [] },
     otel: null,
     reasoningEffort: "off",
     allowedReasoningEfforts: [],

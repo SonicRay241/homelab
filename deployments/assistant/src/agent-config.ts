@@ -8,6 +8,7 @@ import {
   type ReasoningEffort,
 } from "./config.ts";
 import { isRecord } from "./guards.ts";
+import { DEFAULT_TOOL_SCOPE, normalizeShellTier, SHELL_TIERS, type ShellTier, type ToolScope } from "./capabilities.ts";
 
 export const AGENT_CONFIG_FILE = "config.yaml";
 const ALLOWED_KEYS = new Set([
@@ -32,6 +33,8 @@ const ALLOWED_KEYS = new Set([
   "agentMcpAllowedUsers",
   "reasoningEffort",
   "allowedReasoningEfforts",
+  "shell",
+  "tools",
 ]);
 
 export interface AgentOverrides {
@@ -59,6 +62,8 @@ export interface AgentOverrides {
   agentMcpAllowedUsers?: string[];
   reasoningEffort?: ReasoningEffort;
   allowedReasoningEfforts?: ReasoningEffort[];
+  shell?: ShellTier;
+  tools?: Partial<Pick<ToolScope, "allow" | "deny" | "mcpDeny">>;
 }
 
 function userList(value: unknown, key: string, file: string): string[] {
@@ -190,6 +195,25 @@ export function loadAgentOverrides(agentDir: string): AgentOverrides {
       file,
     );
   }
+  if ("shell" in parsed) {
+    const tier = normalizeShellTier(stringValue(parsed.shell, "shell", file));
+    if (!tier) throw new Error(`${file}: shell must be one of: ${SHELL_TIERS.join(", ")}`);
+    overrides.shell = tier;
+  }
+  if ("tools" in parsed) {
+    if (!isRecord(parsed.tools)) throw new Error(`${file}: tools must be a mapping`);
+    const allowedKeys: Record<string, true> = { allow: true, deny: true, mcpDeny: true };
+    for (const key of Object.keys(parsed.tools)) {
+      if (!allowedKeys[key]) {
+        throw new Error(`${file}: unknown key tools.${key} (allowed: ${Object.keys(allowedKeys).join(", ")})`);
+      }
+    }
+    const tools: Partial<Pick<ToolScope, "allow" | "deny" | "mcpDeny">> = {};
+    if ("allow" in parsed.tools) tools.allow = toolPatternList(parsed.tools.allow, "tools.allow", file);
+    if ("deny" in parsed.tools) tools.deny = toolPatternList(parsed.tools.deny, "tools.deny", file);
+    if ("mcpDeny" in parsed.tools) tools.mcpDeny = toolPatternList(parsed.tools.mcpDeny, "tools.mcpDeny", file);
+    overrides.tools = tools;
+  }
   return overrides;
 }
 
@@ -221,9 +245,49 @@ export function applyAgentOverrides(config: AssistantConfig, overrides: AgentOve
     agentMcpAllowedUsers: overrides.agentMcpAllowedUsers ?? config.agentMcpAllowedUsers,
     reasoningEffort: overrides.reasoningEffort ?? config.reasoningEffort,
     allowedReasoningEfforts: overrides.allowedReasoningEfforts ?? config.allowedReasoningEfforts,
+    toolScope: {
+      shell: overrides.shell ?? config.toolScope.shell,
+      allow: overrides.tools?.allow ?? config.toolScope.allow,
+      deny: overrides.tools?.deny ?? config.toolScope.deny,
+      mcpDeny: overrides.tools?.mcpDeny ?? config.toolScope.mcpDeny,
+    },
     // A model override replaces the advertised list; env aliases belong to the default model.
     modelIds: overrides.model ? [modelId] : config.modelIds,
   };
+}
+
+function toolPatternList(value: unknown, key: string, file: string): string[] {
+  if (!Array.isArray(value) || value.some((entry) => typeof entry !== "string")) {
+    throw new Error(`${file}: ${key} must be an array of strings`);
+  }
+  return Array.from(new Set(value.map((entry) => entry.trim()).filter(Boolean)));
+}
+
+/**
+ * Re-reads the tool scope from `<agentDir>/config.yaml` on every request so tightening
+ * or loosening a capability takes effect immediately. A broken file keeps the last good
+ * scope rather than silently falling back to full access.
+ */
+export function loadToolScope(agentDir: string, previous: ToolScope): ToolScope {
+  const file = join(agentDir, AGENT_CONFIG_FILE);
+  if (!existsSync(file)) return DEFAULT_TOOL_SCOPE;
+  try {
+    const raw = readFileSync(file, "utf8");
+    const parsed: unknown = Bun.YAML.parse(raw) ?? {};
+    if (!isRecord(parsed)) throw new Error(`${file}: expected a YAML mapping`);
+    const shell = "shell" in parsed ? normalizeShellTier(String(parsed.shell)) : undefined;
+    if ("shell" in parsed && !shell) throw new Error(`${file}: shell must be one of: ${SHELL_TIERS.join(", ")}`);
+    const tools = isRecord(parsed.tools) ? parsed.tools : {};
+    return {
+      shell: shell ?? DEFAULT_TOOL_SCOPE.shell,
+      allow: "allow" in tools ? toolPatternList(tools.allow, "tools.allow", file) : [],
+      deny: "deny" in tools ? toolPatternList(tools.deny, "tools.deny", file) : [],
+      mcpDeny: "mcpDeny" in tools ? toolPatternList(tools.mcpDeny, "tools.mcpDeny", file) : [],
+    };
+  } catch (error) {
+    console.error(`[capabilities] ${error instanceof Error ? error.message : String(error)}; keeping previous scope`);
+    return previous;
+  }
 }
 
 /** Writes the agent's config.yaml from parsed overrides (used by the CLI). */

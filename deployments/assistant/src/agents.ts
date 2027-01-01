@@ -25,19 +25,26 @@ function defineAgent(base: AssistantConfig, id: string, dir: string): AgentDefin
  * Discovers selectable agents under `agentsDir` plus the env-configured default.
  * A subdirectory is an agent when it contains SOUL.md; its name is the model id.
  * The env agent wins if the same id is also present in the directory scan.
+ * A non-empty `AGENTS` allowlist limits boot to the listed ids; an empty result
+ * falls back to the env default so a typo cannot take the server down.
  */
 export function discoverAgents(base: AssistantConfig): AgentDefinition[] {
+  const allowlist = base.agentsAllowlist ?? [];
+  const permitted = (id: string) => allowlist.length === 0 || allowlist.includes(id);
   const agents = new Map<string, AgentDefinition>();
-  agents.set(base.agentId, defineAgent(base, base.agentId, base.agentDir));
+  if (permitted(base.agentId)) agents.set(base.agentId, defineAgent(base, base.agentId, base.agentDir));
 
   if (existsSync(base.agentsDir)) {
     for (const entry of readdirSync(base.agentsDir, { withFileTypes: true })) {
       if (!entry.isDirectory() || !AGENT_ID.test(entry.name) || agents.has(entry.name)) continue;
+      if (!permitted(entry.name)) continue;
       const dir = join(base.agentsDir, entry.name);
       if (!existsSync(join(dir, "SOUL.md"))) continue;
       agents.set(entry.name, defineAgent(base, entry.name, dir));
     }
   }
+
+  if (agents.size === 0) agents.set(base.agentId, defineAgent(base, base.agentId, base.agentDir));
 
   return [...agents.values()].sort((a, b) => {
     if (a.id === base.agentId) return -1;

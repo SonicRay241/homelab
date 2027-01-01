@@ -1,4 +1,5 @@
 import { resolveAgentDir, resolveAgentsDir, resolveBasedir } from "./basedir.ts";
+import { DEFAULT_TOOL_SCOPE, type ToolScope } from "./capabilities.ts";
 import { DEFAULT_MEMORY_LIMITS, type MemoryLimits } from "./memory.ts";
 
 export const REASONING_EFFORTS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
@@ -65,6 +66,8 @@ export interface AssistantConfig {
   memoryLimits: MemoryLimits;
   /** Root for agent configs, memory, sessions, workspaces, and handoffs. */
   basedir: string;
+  /** `AGENTS` env allowlist: when non-empty only these agent ids boot. */
+  agentsAllowlist: string[];
   /** Root directory holding one subdirectory per selectable agent. */
   agentsDir: string;
   agentDir: string;
@@ -81,6 +84,8 @@ export interface AssistantConfig {
   allowAgentMcp: boolean;
   /** User ids allowed to manage the agent-wide MCP config; empty allows every user of the agent. */
   agentMcpAllowedUsers: string[];
+  /** Which tools this agent may call. Re-read from `config.yaml` per request. */
+  toolScope: ToolScope;
   infisical: InfisicalConfig;
   otel: OtelConfig | null;
   refreshMs: number;
@@ -295,9 +300,18 @@ export function loadConfig(): AssistantConfig {
   const modelIds = Array.from(new Set([modelId, ...aliases]));
 
   const agentId = process.env.AGENT_ID?.trim() || "default";
+  const contextWindow = intEnv("CONTEXT_WINDOW", 128_000);
+  // No MAX_TOKENS: advertise the whole window rather than a guessed 8192. Clients read
+  // `max_output_tokens` from /v1/models and cap generation there, so a low default
+  // silently truncates long answers; the backend still enforces the model's real limit.
+  const maxTokens = Math.min(intEnv("MAX_TOKENS", contextWindow), contextWindow);
   if (!isValidUserId(agentId)) throw new Error(`Invalid AGENT_ID ${JSON.stringify(agentId)}`);
   const basedir = resolveBasedir();
   const agentsDir = resolveAgentsDir(basedir);
+  const agentsAllowlist = (process.env.AGENTS ?? "")
+    .split(",")
+    .map((id) => id.trim())
+    .filter(Boolean);
   const agentDir = resolveAgentDir(basedir, agentsDir, agentId);
 
   return {
@@ -307,8 +321,8 @@ export function loadConfig(): AssistantConfig {
     apiKey: required("API_KEY"),
     modelId,
     modelIds,
-    contextWindow: intEnv("CONTEXT_WINDOW", 128_000),
-    maxTokens: intEnv("MAX_TOKENS", 8_192),
+    contextWindow,
+    maxTokens,
     vision: false,
     maxInputTokens: nonNegativeIntEnv("MAX_INPUT_TOKENS", 0),
     compactionThreshold: ratioEnv("COMPACTION_THRESHOLD", 0.75),
@@ -319,6 +333,7 @@ export function loadConfig(): AssistantConfig {
     memoryLimits: { ...DEFAULT_MEMORY_LIMITS },
     basedir,
     agentsDir,
+    agentsAllowlist,
     agentDir,
     agentId,
     allowedUsers: [],
@@ -327,6 +342,7 @@ export function loadConfig(): AssistantConfig {
     userMcpAllowedUsers: [],
     allowAgentMcp: false,
     agentMcpAllowedUsers: [],
+    toolScope: { ...DEFAULT_TOOL_SCOPE },
     otel: loadOtelConfig(),
     reasoningEffort: reasoningEffortEnv(),
     allowedReasoningEfforts: [],

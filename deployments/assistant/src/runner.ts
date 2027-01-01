@@ -52,6 +52,15 @@ import {
   skillWriteTool,
 } from "./tools.ts";
 import { createWorkspaceTools, WORKSPACE_INSTRUCTIONS, workspaceDirectory } from "./workspace.ts";
+import { loadToolScope } from "./agent-config.ts";
+import {
+  mcpToolDenied,
+  stripToolScope,
+  toolAllowed,
+  toolScopeInstructions,
+  unmatchedAllowEntries,
+  type ToolScope,
+} from "./capabilities.ts";
 import { mcpConfigTools, mcpLoginTool, mcpStatusTool, userMcpDir, type McpRegistry } from "./mcp.ts";
 import {
   collectToolNames,
@@ -93,6 +102,9 @@ export function isReasoningEffortAllowed(
 ): boolean {
   return reasoningEffortsForConfig(config).includes(effort);
 }
+
+/** Last good tool scope per agent dir, kept so a broken config.yaml never widens access. */
+const lastToolScopes = new Map<string, ToolScope>();
 
 export function memoryDirectory(config: AssistantConfig, userId: string): string {
   return join(config.agentDir, "users", userId, "memories");
@@ -677,13 +689,10 @@ export async function runResponse(options: RunOptions): Promise<Record<string, u
     throw new RequestError("input is required");
   }
 
-  const baseSystemPrompt = previous
-    ? withSoul(previous.systemPrompt, await loadSoul(config))
+  const storedBase = previous
+    ? withSoul(stripToolScope(previous.systemPrompt), await loadSoul(config))
     : await buildBaseSystemPrompt(config, userId, userHash, handoffStore, agentIds);
   const instructions = [normalized.rawInstructions, ...converted.instructions].filter(Boolean).join("\n\n");
-  const systemPrompt = instructions
-    ? `${baseSystemPrompt}\n\n# Client instructions\n${instructions}`
-    : baseSystemPrompt;
 
   const reservedClientTools = normalized.clientTools.filter((tool) => isServerToolName(tool.name));
   if (reservedClientTools.length) {
@@ -700,6 +709,9 @@ export async function runResponse(options: RunOptions): Promise<Record<string, u
   const skills = new SkillStore(skillDirectory(config, userId));
   const handoffTranscript = messagesToSearchText(contextMessages.slice(-20)).slice(-20_000);
   const registry = options.mcpRegistry;
+  // Hot-read: flipping a flag in config.yaml applies to the next request, no restart.
+  const toolScope = loadToolScope(config.agentDir, lastToolScopes.get(config.agentDir) ?? config.toolScope);
+  lastToolScopes.set(config.agentDir, toolScope);
   const agentMcpAllowed = registry !== undefined && isAgentMcpAllowed(config, userId);
   const userMcpAllowed = registry !== undefined && isUserMcpAllowed(config, userId);
   const agentMcpScope = { dir: config.agentDir, registry: registry! };
@@ -708,7 +720,7 @@ export async function runResponse(options: RunOptions): Promise<Record<string, u
     ? [
         ...(await registry.toolsFor(config.agentDir)),
         ...(userMcpAllowed ? await registry.toolsFor(userMcpScope.dir) : []),
-      ]
+      ].filter((tool) => !mcpToolDenied(toolScope, tool.name))
     : [];
   const mcpControlTools: AgentTool[] = registry && (agentMcpAllowed || userMcpAllowed)
     ? [
@@ -745,10 +757,27 @@ export async function runResponse(options: RunOptions): Promise<Record<string, u
     namespaceServerTool(skillSearchTool(skills)),
     namespaceServerTool(skillDeleteTool(skills)),
     namespaceServerTool(skillImportTool(skills, handoffStore, scope)),
-    ...createWorkspaceTools(workspaceDirectory(config, userHash)).map((tool) => namespaceServerTool(tool)),
+    ...createWorkspaceTools(workspaceDirectory(config, userHash), toolScope.shell).map((tool) =>
+      namespaceServerTool(tool),
+    ),
     ...mcpTools,
     ...mcpControlTools,
-  ];
+  ].filter((tool) => toolAllowed(toolScope, tool.name));
+  const unmatched = unmatchedAllowEntries(toolScope, serverTools.map((tool) => tool.name));
+  if (unmatched.length) {
+    throw new RequestError(
+      `config.yaml toolAllow names tools this agent does not have: ${unmatched.join(", ")}`,
+      500,
+      "capability_config_error",
+    );
+  }
+  const scopeInstructions = toolScopeInstructions(serverTools.map((tool) => tool.name), toolScope);
+  // Client instructions are per request; the scope block is stored so the next turn
+  // can rebuild it from the config that is current then.
+  const storedPrompt = [storedBase, scopeInstructions].filter(Boolean).join("\n\n");
+  const systemPrompt = [storedPrompt, instructions ? `# Client instructions\n${instructions}` : ""]
+    .filter(Boolean)
+    .join("\n\n");
   const clientToolNames = new Set(normalized.clientTools.map((tool) => tool.name));
   const tools: AgentTool[] = [...serverTools, ...normalized.clientTools.map(clientToolStub)];
 
@@ -975,7 +1004,7 @@ export async function runResponse(options: RunOptions): Promise<Record<string, u
         userHash,
         agentId: config.agentId,
         createdAt: Date.now(),
-        systemPrompt: baseSystemPrompt,
+        systemPrompt: storedPrompt,
         messages: storedMessages,
         response,
         replay: options.replay === true,

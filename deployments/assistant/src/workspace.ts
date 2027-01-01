@@ -1,8 +1,33 @@
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { mkdtempSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, extname, join, resolve, sep } from "node:path";
 import type { AgentTool } from "@mariozechner/pi-agent-core";
 import { Type, type Static } from "@mariozechner/pi-ai";
 import type { AssistantConfig } from "./config.ts";
+import { LOW_SHELL_BINARIES, type ShellTier } from "./capabilities.ts";
+
+/** Builds a directory of symlinks holding only the low-tier binaries that exist on this host. */
+function buildLowShellPath(): string {
+  const dir = mkdtempSync(join(tmpdir(), "assistant-lowshell-"));
+  for (const name of LOW_SHELL_BINARIES) {
+    const source = Bun.which(name);
+    if (!source) continue;
+    try {
+      symlinkSync(source, join(dir, name));
+    } catch {
+      // A missing binary just is not offered on this host.
+    }
+  }
+  return dir;
+}
+
+/** The host's binaries do not change while we run, so build this once, not per request. */
+let lowShellPathCache: string | undefined;
+function lowShellPath(): string {
+  lowShellPathCache ??= buildLowShellPath();
+  return lowShellPathCache;
+}
 
 const MAX_READ_BYTES = 5 * 1024 * 1024;
 const MAX_WRITE_CHARS = 2 * 1024 * 1024;
@@ -143,13 +168,21 @@ function editTool(root: string): AgentTool<typeof EditParams> {
   };
 }
 
-function bashTool(root: string): AgentTool<typeof BashParams> {
+function bashTool(root: string, tier: ShellTier): AgentTool<typeof BashParams> {
+  // low: a PATH pointing at a whitelist of scripting/HTTP binaries only, so ssh,
+  // tailscale, package managers and other host tooling are simply not there to call.
+  // ponytail: no chroot/namespace; a known absolute path can still be executed. Real
+  // isolation is a container/uid change, which is the `high` tier's job to grant.
+  const lowPath = tier === "low" ? lowShellPath() : undefined;
   return {
     name: "bash",
     label: "Bash",
     description:
       "Run a bash command in the user's workspace. The command starts in the workspace and inherits a " +
-      "minimal environment (no server secrets). This is a working directory, not a filesystem sandbox.",
+      "minimal environment (no server secrets). This is a working directory, not a filesystem sandbox." +
+      (tier === "low"
+        ? " This agent is on the low shell tier: only scripting and HTTP tools are on the path; ssh, tailscale and package managers are not available."
+        : ""),
     parameters: BashParams,
     execute: async (_id, params) => {
       await mkdir(root, { recursive: true });
@@ -157,7 +190,7 @@ function bashTool(root: string): AgentTool<typeof BashParams> {
       const proc = Bun.spawn(["bash", "--noprofile", "--norc", "-c", params.command], {
         cwd: root,
         env: {
-          PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+          PATH: lowPath ?? process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
           HOME: root,
           LANG: process.env.LANG ?? "C.UTF-8",
           TERM: "dumb",
@@ -190,8 +223,9 @@ function bashTool(root: string): AgentTool<typeof BashParams> {
   };
 }
 
-export function createWorkspaceTools(root: string): AgentTool[] {
-  return [readTool(root), writeTool(root), editTool(root), bashTool(root)];
+export function createWorkspaceTools(root: string, shellTier: ShellTier = "low"): AgentTool[] {
+  const files = [readTool(root), writeTool(root), editTool(root)];
+  return shellTier === "off" ? files : [...files, bashTool(root, shellTier)];
 }
 
 export const WORKSPACE_INSTRUCTIONS = `# Two workspaces, two places
