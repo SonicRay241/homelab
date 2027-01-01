@@ -58,6 +58,11 @@ describe("agent CLI", () => {
     expect((await cli(["set", "research", "memoryLimit", "0"], base)).code).toBe(1);
     expect((await cli(["set", "research", "vision", "yes"], base)).code).toBe(1);
     expect((await cli(["set", "research", "allowedReasoningEfforts", "low,high,none"], base)).code).toBe(0);
+    expect((await cli(["set", "research", "shell", "low"], base)).code).toBe(0);
+    expect((await cli(["set", "research", "shell", "full"], base)).code).toBe(1);
+    expect((await cli(["set", "research", "tools.allow", "memory,skill_*"], base)).code).toBe(0);
+    expect((await cli(["set", "research", "tools.deny", "bash"], base)).code).toBe(0);
+    expect((await cli(["set", "research", "tools.mcpDeny", "dokploy"], base)).code).toBe(0);
     expect((await cli(["allow", "research", "bob"], base)).code).toBe(0);
     expect((await cli(["deny", "research", "mallory"], base)).code).toBe(0);
 
@@ -74,11 +79,20 @@ describe("agent CLI", () => {
       memoryLimit: 4_000,
       userLimit: 900,
       allowedReasoningEfforts: ["low", "high", "off"],
+      shell: "low",
+      tools: { allow: ["memory", "skill_*"], deny: ["bash"], mcpDeny: ["dokploy"] },
     });
+    expect((await cli(["unset", "research", "tools.deny"], base)).code).toBe(0);
+    expect(loadAgentOverrides(agentDir).tools).toEqual({ allow: ["memory", "skill_*"], mcpDeny: ["dokploy"] });
+    expect((await cli(["unset", "research", "tools.allow"], base)).code).toBe(0);
+    expect((await cli(["unset", "research", "tools.mcpDeny"], base)).code).toBe(0);
+    expect(loadAgentOverrides(agentDir).tools).toBeUndefined();
+    expect((await cli(["set", "research", "tools.bogus", "x"], base)).code).toBe(1);
     expect(config.apiKey).toBe("super-secret");
 
     const shown = await cli(["show", "research"], base);
     expect(shown.out).toContain("model: research:cloud");
+    expect(shown.out).toContain("shell: low");
     expect(shown.out).toContain("reasoningEffort: high");
     expect(shown.out).toContain("vision: true");
     expect(shown.out).not.toContain("super-secret");

@@ -89,7 +89,20 @@ const SET_KEYS = new Set([
   "reasoningEffort",
   "allowedReasoningEfforts",
   "shell",
+  "tools.allow",
+  "tools.deny",
+  "tools.mcpDeny",
 ]);
+
+const TOOL_PATTERN_KEYS = ["tools.allow", "tools.deny", "tools.mcpDeny"] as const;
+type ToolPatternKey = (typeof TOOL_PATTERN_KEYS)[number];
+
+/** Splits a dotted `tools.<field>` key into the nested key config.yaml uses. */
+function toolField(key: string): "allow" | "deny" | "mcpDeny" | undefined {
+  if (!key.startsWith("tools.")) return undefined;
+  const field = key.slice("tools.".length);
+  return field === "allow" || field === "deny" || field === "mcpDeny" ? field : undefined;
+}
 
 function parseFlags(args: string[]): { positionals: string[]; flags: Map<string, string | true> } {
   const positionals: string[] = [];
@@ -159,6 +172,12 @@ function parseValue(key: string, raw: string): string | number | boolean | strin
     const tier = normalizeShellTier(raw);
     if (!tier) throw new Error(`shell must be one of: ${SHELL_TIERS.join(", ")}`);
     return tier;
+  }
+  if ((TOOL_PATTERN_KEYS as readonly string[]).includes(key)) {
+    return raw
+      .split(",")
+      .map((pattern) => pattern.trim())
+      .filter(Boolean);
   }
   if (key === "maxTokens") {
     const value = Number(raw);
@@ -292,23 +311,41 @@ function cmdShow(positionals: string[]): void {
 
 function cmdSet(positionals: string[]): void {
   const [name, key, value] = positionals;
-  if (!name || !key || value === undefined) throw new Error("usage: bun run cli.ts set <agent> <key> <value>");
+  if (!name || !key || value === undefined) {
+    throw new Error("usage: bun run cli.ts set <agent> <key> <value>");
+  }
   if (!SET_KEYS.has(key)) throw new Error(`unknown key ${JSON.stringify(key)}; allowed: ${[...SET_KEYS].join(", ")}`);
   const dir = requireAgent(name);
   const config = loadAgentOverrides(dir);
   const parsed = parseValue(key, value);
-  writeAgentOverrides(dir, { ...config, [key]: parsed });
+  const field = toolField(key);
+  if (field) {
+    writeAgentOverrides(dir, { ...config, tools: { ...config.tools, [field]: parsed } });
+  } else {
+    writeAgentOverrides(dir, { ...config, [key]: parsed });
+  }
   console.log(`set ${name}.${key}`);
 }
 
 function cmdUnset(positionals: string[]): void {
   const [name, key] = positionals;
   if (!name || !key) throw new Error("usage: bun run cli.ts unset <agent> <key>");
-  if (!SET_KEYS.has(key)) throw new Error(`unknown key ${JSON.stringify(key)}`);
+  const field = toolField(key);
+  if (!SET_KEYS.has(key) && !field) throw new Error(`unknown key ${JSON.stringify(key)}`);
   const dir = requireAgent(name);
   const config = loadAgentOverrides(dir);
-  delete config[key as keyof AgentOverrides];
-  writeAgentOverrides(dir, config);
+  if (field) {
+    const tools = { ...config.tools };
+    delete tools[field];
+    if (Object.keys(tools).length) writeAgentOverrides(dir, { ...config, tools });
+    else {
+      const { tools: _dropped, ...rest } = config;
+      writeAgentOverrides(dir, rest);
+    }
+  } else {
+    delete config[key as keyof AgentOverrides];
+    writeAgentOverrides(dir, config);
+  }
   console.log(`unset ${name}.${key}`);
 }
 

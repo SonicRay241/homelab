@@ -295,6 +295,10 @@ bun run cli set research apiKey sk-...
 bun run cli set research reasoningEffort high
 bun run cli set research vision true
 bun run cli set research allowedReasoningEfforts low,high
+bun run cli set research shell low
+bun run cli set research tools.allow memory,skill_*
+bun run cli set research tools.deny bash
+bun run cli set research tools.mcpDeny dokploy
 bun run cli allow research bob
 bun run cli deny research mallory
 bun run cli validate
