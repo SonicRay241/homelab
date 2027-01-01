@@ -1,7 +1,43 @@
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { resolveAgentDir, resolveAgentsDir, resolveBasedir } from "../basedir.ts";
 import { keyHash } from "../auth/users.ts";
+import { isRecord } from "../guards.ts";
 import type { BotConfig } from "./types.ts";
+
+/** Knobs re-read per message instead of only at boot, mirroring the hot-read tool scope. */
+export interface BotKnobs {
+  historyLimit: number;
+  contextHours: number;
+  commandPrefix: string;
+}
+
+/**
+ * Re-reads the bot's tuning knobs from `<agentDir>/config.yaml` on every
+ * message, the way the tool scope is hot-read, so a context-window tweak needs
+ * no bot restart. A missing file or a bad value keeps the boot value from the
+ * env. The three keys are in the API's own allowlist (`agent-config.ts`), so a
+ * bot knob never makes the shared config.yaml invalid for the API.
+ */
+export function loadBotKnobs(agentDir: string, fallback: BotKnobs): BotKnobs {
+  const file = join(agentDir, "config.yaml");
+  if (!existsSync(file)) return fallback;
+  try {
+    const parsed: unknown = Bun.YAML.parse(readFileSync(file, "utf8")) ?? {};
+    if (!isRecord(parsed)) return fallback;
+    const next: BotKnobs = { ...fallback };
+    const historyLimit = Number(parsed.botHistoryLimit);
+    if (Number.isFinite(historyLimit) && historyLimit > 0) next.historyLimit = Math.min(100, Math.floor(historyLimit));
+    const contextHours = Number(parsed.botContextHours);
+    if (Number.isFinite(contextHours) && contextHours > 0) next.contextHours = Math.min(168, Math.floor(contextHours));
+    const commandPrefix = typeof parsed.botCommandPrefix === "string" ? parsed.botCommandPrefix.trim() : "";
+    if (commandPrefix) next.commandPrefix = commandPrefix;
+    return next;
+  } catch (error) {
+    console.error(`[bot] ${error instanceof Error ? error.message : String(error)}; keeping previous bot knobs`);
+    return fallback;
+  }
+}
 
 function required(env: Record<string, string | undefined>, name: string): string {
   const value = env[name]?.trim();
@@ -29,14 +65,10 @@ export function loadBotConfig(env: Record<string, string | undefined> = process.
   const apiKey = required(env, "BOT_AGENT_API_KEY");
   const basedir = resolveBasedir(env.BASEDIR);
   const stateFile = env.BOT_STATE_FILE?.trim() || join(basedir, "bot", `${mode}.json`);
+  const agentDir = resolveAgentDir(basedir, resolveAgentsDir(basedir, env.AGENTS_DIR), agent, env.AGENT_DIR);
   // The bot's images land in the same workspace the agent's `read` tool sees:
   // the main API scopes workspaces by the client key hash of the shared bot key.
-  const workspaceRoot =
-    env.BOT_WORKSPACE?.trim() ||
-    join(
-      resolveAgentDir(basedir, resolveAgentsDir(basedir, env.AGENTS_DIR), agent, env.AGENT_DIR),
-      `user-${keyHash(apiKey)}`,
-    );
+  const workspaceRoot = env.BOT_WORKSPACE?.trim() || join(agentDir, `user-${keyHash(apiKey)}`);
   return {
     mode,
     token,
@@ -49,5 +81,6 @@ export function loadBotConfig(env: Record<string, string | undefined> = process.
     contextHours: positiveInt(env, "BOT_CONTEXT_HOURS", 24, 168),
     workspaceRoot,
     stateFile,
+    agentDir,
   };
 }

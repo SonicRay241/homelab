@@ -43,12 +43,25 @@ export function isRestricted(scope: ToolScope): boolean {
   return scope.shell === "off" || scope.allow.length > 0 || scope.deny.length > 0 || scope.mcpDeny.length > 0;
 }
 
-/** Tools are named `server_memory` on the wire; config may write `memory`. A trailing `*` is a prefix. */
+/**
+ * Tools are named `server_memory` on the wire; config may write `memory`. MCP
+ * tools are `mcp__<server>_<tool>`, and config may name the server alone
+ * (`dokploy`) to allow all of its tools. A trailing `*` is a prefix.
+ */
 function namesTool(pattern: string, toolName: string): boolean {
   const wanted = pattern.trim().toLowerCase();
   if (!wanted) return false;
-  const candidates = [toolName.toLowerCase(), toolName.toLowerCase().replace(/^server_/, "")];
-  if (wanted.endsWith("*")) return candidates.some((name) => name.startsWith(wanted.slice(0, -1)));
+  const name = toolName.toLowerCase();
+  const candidates = [name, name.replace(/^server_/, "")];
+  if (name.startsWith("mcp__")) {
+    const rest = name.slice("mcp__".length);
+    candidates.push(rest);
+    // `dokploy` (or `dokploy_*`) allows every tool of a server whose name may
+    // itself contain underscores, so match it as the `mcp__<pattern>_` prefix.
+    if (rest.startsWith(`${wanted}_`)) return true;
+    if (wanted.endsWith("*") && rest.startsWith(wanted.slice(0, -1))) return true;
+  }
+  if (wanted.endsWith("*")) return candidates.some((candidate) => candidate.startsWith(wanted.slice(0, -1)));
   return candidates.includes(wanted);
 }
 

@@ -1,13 +1,16 @@
 import { afterEach, describe, expect, it } from "bun:test";
+import { writeFileSync } from "node:fs";
 import { mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { handleAdminCommand } from "../src/bot/admin.ts";
-import { loadBotConfig } from "../src/bot/config.ts";
+import { loadBotConfig, loadBotKnobs } from "../src/bot/config.ts";
 import { createBotRuntime, recentContextNote, shardText, splitContext } from "../src/bot/core.ts";
+import { createDiscordAdapter } from "../src/bot/discord.ts";
 import { BotStateStore } from "../src/bot/store.ts";
 import { keyHash } from "../src/auth/users.ts";
 import { workspaceForLinkedUser } from "../src/bot/images.ts";
+import { describeChat } from "../src/bot/tools.ts";
 import type { BotAdapter, BotConfig, BotMessage, BotSend } from "../src/bot/types.ts";
 
 const dirs: string[] = [];
@@ -37,8 +40,19 @@ async function tempConfig(overrides: Partial<BotConfig> = {}): Promise<BotConfig
     contextHours: 24,
     workspaceRoot: await tempWorkspace(),
     stateFile: await tempStateFile(),
+    agentDir: await tempWorkspace(),
     ...overrides,
   };
+}
+
+/** Adds a createThread fake so thread-mode tests can assert the destination chat. */
+function withThreads(fake: FakeAdapter): FakeAdapter & { threads: { chatId: string; name: string; messageId: string }[] } {
+  const threads: { chatId: string; name: string; messageId: string }[] = [];
+  fake.adapter.createThread = async (chatId, name, messageId) => {
+    threads.push({ chatId, name, messageId });
+    return `thread-${threads.length}`;
+  };
+  return { ...fake, threads };
 }
 
 function message(overrides: Partial<BotMessage> = {}): BotMessage {
@@ -59,6 +73,7 @@ interface FakeAdapter {
   sent: { chatId: string; message: BotSend }[];
   edits: { chatId: string; id: string; text: string }[];
   reactions: { chatId: string; id: string; emoji: string; remove: boolean }[];
+  typings: string[];
   inject: (message: BotMessage) => void;
   waitForSends: (count: number) => Promise<void>;
 }
@@ -68,6 +83,7 @@ function fakeAdapter(history: BotMessage[] = [], lookup: BotMessage[] = []): Fak
   const sent: { chatId: string; message: BotSend }[] = [];
   const edits: { chatId: string; id: string; text: string }[] = [];
   const reactions: { chatId: string; id: string; emoji: string; remove: boolean }[] = [];
+  const typings: string[] = [];
   let onMessage: ((message: BotMessage) => void) | null = null;
   const sendWaiters: { count: number; resolve: () => void }[] = [];
   const adapter: BotAdapter = {
@@ -99,6 +115,10 @@ function fakeAdapter(history: BotMessage[] = [], lookup: BotMessage[] = []): Fak
       reactions.push({ chatId, id, emoji, remove });
       return true;
     },
+    async typing(chatId) {
+      typings.push(chatId);
+      return true;
+    },
   };
   const waitForSends = (count: number): Promise<void> => {
     if (sent.length >= count) return Promise.resolve();
@@ -106,7 +126,7 @@ function fakeAdapter(history: BotMessage[] = [], lookup: BotMessage[] = []): Fak
     sendWaiters.push({ count, resolve });
     return promise;
   };
-  return { adapter, sent, edits, reactions, inject: (msg) => onMessage?.(msg), waitForSends };
+  return { adapter, sent, edits, reactions, typings, inject: (msg) => onMessage?.(msg), waitForSends };
 }
 
 interface ScriptedResponse {
@@ -422,11 +442,11 @@ describe("bot runtime", () => {
     const fake = fakeAdapter();
     const runtime = createBotRuntime(cfg, fake.adapter);
     await runtime.start();
-    fake.inject(message({ authorId: "owner1", text: "!allow u9 g7", mentionsBot: false }));
+    fake.inject(message({ id: "m1", authorId: "owner1", text: "!allow u9 g7", mentionsBot: false }));
     await fake.waitForSends(1);
-    fake.inject(message({ authorId: "u1", text: "!allow u9", mentionsBot: false }));
+    fake.inject(message({ id: "m2", authorId: "u1", text: "!allow u9", mentionsBot: false }));
     await fake.waitForSends(2);
-    fake.inject(message({ authorId: "u1", text: "!whoami", mentionsBot: false }));
+    fake.inject(message({ id: "m3", authorId: "u1", text: "!whoami", mentionsBot: false }));
     await fake.waitForSends(3);
 
     expect(stub.requests).toHaveLength(0);
@@ -503,6 +523,118 @@ describe("status reactions", () => {
     await waitFor(() => fake.sent.length === 1);
     expect(fake.sent).toHaveLength(1);
     expect(fake.reactions).toHaveLength(0);
+    await runtime.stop();
+  });
+});
+
+describe("queued follow-ups", () => {
+  it("merges messages that arrived mid-turn into one follow-up prompt", async () => {
+    const cfg = await tempConfig();
+    const requests: Record<string, unknown>[] = [];
+    const { promise: releaseFirst, resolve: release } = Promise.withResolvers<void>();
+    let round = 0;
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+      requests.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+      round++;
+      if (round === 1) {
+        await releaseFirst;
+        return new Response(JSON.stringify({ id: "resp_1", output: decide("reply", { text: "first" }) }), {
+          status: 200,
+        });
+      }
+      return new Response(JSON.stringify({ id: `resp_${round}`, output: decide("reply", { text: "together" }) }), {
+        status: 200,
+      });
+    }) as typeof fetch;
+
+    const fake = fakeAdapter();
+    const runtime = createBotRuntime(cfg, fake.adapter);
+    await runtime.start();
+    fake.inject(message({ id: "m1", text: "first question" }));
+    while (requests.length === 0) await Promise.resolve();
+    fake.inject(message({ id: "m2", text: "second question" }));
+    fake.inject(message({ id: "m3", text: "third question" }));
+    release();
+    await fake.waitForSends(2);
+
+    // One follow-up turn for both queued messages, not one turn each.
+    expect(requests).toHaveLength(2);
+    const prompt = String((requests[1]?.input as { content: string }[])[0]?.content);
+    expect(prompt).toContain("second question");
+    expect(prompt).toContain("third question");
+    // The newest message is the trigger, so the reply threads under it.
+    expect(fake.sent[1]?.message.replyTo).toBe("m3");
+    await runtime.stop();
+  });
+});
+
+describe("message replay", () => {
+  it("ignores a message id that already ran a turn", async () => {
+    const cfg = await tempConfig();
+    const stub = stubAgent([{ id: "resp_1", output: decide("reply", { text: "once" }) }]);
+    const fake = fakeAdapter();
+    const runtime = createBotRuntime(cfg, fake.adapter);
+    await runtime.start();
+    fake.inject(message({ id: "m1" }));
+    await fake.waitForSends(1);
+    // The same message arriving again after a gateway resume must not re-run.
+    fake.inject(message({ id: "m1" }));
+    fake.inject(message({ id: "m2", text: "new" }));
+    await fake.waitForSends(2);
+
+    expect(stub.requests).toHaveLength(2);
+    expect(fake.sent).toHaveLength(2);
+    await runtime.stop();
+  });
+});
+
+describe("typing indicator", () => {
+  it("stays quiet until wrapup, then pings the chat and stops with the turn", async () => {
+    const cfg = await tempConfig();
+    stubAgent([
+      { id: "resp_1", output: decide("continue", { note: "digging" }) },
+      { id: "resp_2", output: decide("wrapup") },
+      { id: "resp_3", output: decide("reply", { text: "here it is" }) },
+    ]);
+    const fake = fakeAdapter();
+    const runtime = createBotRuntime(cfg, fake.adapter);
+    await runtime.start();
+    fake.inject(message({ id: "m1" }));
+    await fake.waitForSends(2);
+
+    expect(fake.sent.map((entry) => entry.message.text)).toEqual(["digging", "here it is"]);
+    // One ping for the wrap-up round, none while merely working.
+    expect(fake.typings).toEqual(["c1"]);
+    await runtime.stop();
+  });
+
+  it("never pings when the agent just answers", async () => {
+    const cfg = await tempConfig();
+    stubAgent([{ id: "resp_1", output: decide("reply", { text: "straight answer" }) }]);
+    const fake = fakeAdapter();
+    const runtime = createBotRuntime(cfg, fake.adapter);
+    await runtime.start();
+    fake.inject(message({ id: "m1" }));
+    await fake.waitForSends(1);
+
+    expect(fake.typings).toHaveLength(0);
+    await runtime.stop();
+  });
+
+  it("survives an adapter without typing support", async () => {
+    const cfg = await tempConfig();
+    stubAgent([
+      { id: "resp_1", output: decide("wrapup") },
+      { id: "resp_2", output: decide("reply", { text: "still works" }) },
+    ]);
+    const fake = fakeAdapter();
+    const adapter = { ...fake.adapter, typing: undefined };
+    const runtime = createBotRuntime(cfg, adapter as BotAdapter);
+    await runtime.start();
+    fake.inject(message({ id: "m1" }));
+    await fake.waitForSends(1);
+
+    expect(fake.sent[0]?.message.text).toBe("still works");
     await runtime.stop();
   });
 });
@@ -610,6 +742,28 @@ describe("vision", () => {
     await runtime.stop();
   });
 
+  it("saves a non-image attachment into the workspace and names it in the prompt", async () => {
+    const cfg = await tempConfig();
+    const stub = stubAgent([{ id: "resp_1", output: decide("reply", { text: "got the log" }) }]);
+    const fake = fakeAdapter();
+    const runtime = createBotRuntime(cfg, fake.adapter);
+    await runtime.start();
+    fake.inject(
+      message({
+        id: "m1",
+        text: "what is wrong here?",
+        attachments: [{ filename: "error.log", mimeType: "text/plain", text: "line one\nline two" }],
+      }),
+    );
+    await fake.waitForSends(1);
+
+    const prompt = String((stub.requests[0]?.input as { content: unknown }[])[0]?.content);
+    expect(prompt).toContain("bot-files/c1/m1-0-error.log");
+    const stored = await Bun.file(join(cfg.workspaceRoot, "bot-files/c1/m1-0-error.log")).text();
+    expect(stored).toBe("line one\nline two");
+    await runtime.stop();
+  });
+
   it("reports workspace paths for images in bot_history", async () => {
     const cfg = await tempConfig();
     const requests: Record<string, unknown>[] = [];
@@ -698,6 +852,35 @@ describe("hybrid context", () => {
     // The month-old message is outside the 24h window but still in the last-20 note.
     expect(prompt).toContain("may or may not be relevant");
     expect(prompt).toContain("a month ago");
+    await runtime.stop();
+  });
+
+  it("caps the transcript at the character budget, dropping the oldest lines", () => {
+    const messages = [1, 2, 3, 4].map((n) => message({ id: `m${n}`, text: `line-${n}` }));
+    const full = describeChat(messages, 10_000);
+    expect(full).toBe("alice: line-1\nalice: line-2\nalice: line-3\nalice: line-4");
+    // Two lines fit (13 chars each + newline): the newest two survive.
+    const capped = describeChat(messages, 30);
+    expect(capped).toContain("line-4");
+    expect(capped).toContain("line-3");
+    expect(capped).not.toContain("line-1");
+    expect(capped).toContain("2 earlier message(s) omitted");
+  });
+
+  it("sends a window message once, not again in the recent note", async () => {
+    const cfg = await tempConfig();
+    const stub = stubAgent([{ id: "resp_1", output: decide("reply", { text: "ok" }) }]);
+    const now = Date.now();
+    const fake = fakeAdapter([message({ id: "m0", text: "unique-marker", timestamp: now - 60_000 })]);
+    const runtime = createBotRuntime(cfg, fake.adapter);
+    await runtime.start();
+    fake.inject(message({ id: "m1", text: "what was said?" }));
+    await fake.waitForSends(1);
+
+    const prompt = String((stub.requests[0]?.input as { content: string }[])[0]?.content);
+    expect(prompt.split("unique-marker")).toHaveLength(2);
+    // Inside the window, so no separate non-authoritative note is sent.
+    expect(prompt).not.toContain("may or may not be relevant");
     await runtime.stop();
   });
 
@@ -1025,6 +1208,171 @@ describe("linked identity", () => {
   });
 });
 
+describe("discord rate limits", () => {
+  it("waits out a 429 and retries the send", async () => {
+    let calls = 0;
+    globalThis.fetch = (async () => {
+      calls++;
+      if (calls === 1) {
+        return new Response(JSON.stringify({ retry_after: 0.01, global: false }), {
+          status: 429,
+          headers: { "content-type": "application/json", "x-ratelimit-reset-after": "0.01" },
+        });
+      }
+      return new Response(JSON.stringify({ id: "discord-1" }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const adapter = createDiscordAdapter("token");
+    const id = await adapter.send("c1", { text: "hi" });
+    expect(id).toBe("discord-1");
+    expect(calls).toBe(2);
+  });
+
+  it("gives up after the retry budget and throws", async () => {
+    let calls = 0;
+    globalThis.fetch = (async () => {
+      calls++;
+      return new Response(JSON.stringify({ retry_after: 0.001 }), {
+        status: 429,
+        headers: { "x-ratelimit-reset-after": "0.001" },
+      });
+    }) as unknown as typeof fetch;
+
+    const adapter = createDiscordAdapter("token");
+    await expect(adapter.send("c1", { text: "hi" })).rejects.toThrow("429");
+    // Initial call + 3 retries.
+    expect(calls).toBe(4);
+  });
+});
+
+describe("thread mode", () => {
+  it("answers in a new thread off the triggering message", async () => {
+    const cfg = await tempConfig();
+    const store = new BotStateStore(cfg.stateFile);
+    store.setThreadMode("c1", true);
+    stubAgent([{ id: "resp_1", output: decide("reply", { text: "in a thread" }) }]);
+    const fake = fakeAdapter();
+    const threaded = withThreads(fake);
+    const runtime = createBotRuntime(cfg, threaded.adapter);
+    await runtime.start();
+    fake.inject(message({ id: "m1" }));
+    await fake.waitForSends(1);
+
+    expect(threaded.threads).toEqual([{ chatId: "c1", name: "bot: hello", messageId: "m1" }]);
+    expect(fake.sent[0]?.chatId).toBe("thread-1");
+    await runtime.stop();
+  });
+
+  it("answers in the channel when thread mode is off", async () => {
+    const cfg = await tempConfig();
+    stubAgent([{ id: "resp_1", output: decide("reply", { text: "plain" }) }]);
+    const fake = fakeAdapter();
+    const threaded = withThreads(fake);
+    const runtime = createBotRuntime(cfg, threaded.adapter);
+    await runtime.start();
+    fake.inject(message({ id: "m1" }));
+    await fake.waitForSends(1);
+
+    expect(threaded.threads).toHaveLength(0);
+    expect(fake.sent[0]?.chatId).toBe("c1");
+    await runtime.stop();
+  });
+
+  it("keeps steering keyed on the origin channel while answering in the thread", async () => {
+    const cfg = await tempConfig();
+    new BotStateStore(cfg.stateFile).setThreadMode("c1", true);
+    stubAgent([
+      { id: "resp_1", output: decide("reply", { text: "one" }) },
+      { id: "resp_2", output: decide("reply", { text: "two" }) },
+    ]);
+    const fake = fakeAdapter();
+    const threaded = withThreads(fake);
+    const runtime = createBotRuntime(cfg, threaded.adapter);
+    await runtime.start();
+    fake.inject(message({ id: "m1" }));
+    await fake.waitForSends(1);
+    fake.inject(message({ id: "m2", text: "second" }));
+    await fake.waitForSends(2);
+
+    // Both replies land in threads, one thread per turn.
+    expect(fake.sent.map((entry) => entry.chatId)).toEqual(["thread-1", "thread-2"]);
+    await runtime.stop();
+  });
+
+  it("toggle command is owner only", async () => {
+    const cfg = { ownerId: "owner1", commandPrefix: "!" };
+    const store = new BotStateStore(await tempStateFile());
+    const denied = handleAdminCommand({ message: message({ authorId: "u1", text: "!thread" }), config: cfg, store });
+    expect(denied.reply).toContain("Only the bot owner");
+    const ok = handleAdminCommand({ message: message({ authorId: "owner1", text: "!thread" }), config: cfg, store });
+    expect(ok.reply).toContain("answers in a thread");
+    expect(store.chat("c1").thread).toBe(true);
+    handleAdminCommand({ message: message({ authorId: "owner1", text: "!thread off" }), config: cfg, store });
+    expect(store.chat("c1").thread).toBeUndefined();
+  });
+});
+
+describe("hot bot knobs", () => {
+  it("picks up a botContextHours change from config.yaml without a restart", async () => {
+    const cfg = await tempConfig({ historyLimit: 5, contextHours: 24 });
+    writeFileSync(join(cfg.agentDir, "config.yaml"), "botContextHours: 1\n");
+    const stub = stubAgent([{ id: "resp_1", output: decide("reply", { text: "ok" }) }]);
+    // A message 2 hours old: inside the 24h boot window, outside the 1h knob.
+    const fake = fakeAdapter([message({ id: "m0", text: "two-hours-ago", timestamp: Date.now() - 2 * 3_600_000 })]);
+    const runtime = createBotRuntime(cfg, fake.adapter);
+    await runtime.start();
+    fake.inject(message({ id: "m1", text: "what happened?" }));
+    await fake.waitForSends(1);
+
+    const prompt = String((stub.requests[0]?.input as { content: string }[])[0]?.content);
+    expect(prompt).toContain("last 1h");
+    await runtime.stop();
+  });
+
+  it("keeps the boot value when config.yaml is missing", () => {
+    const boot = { historyLimit: 20, contextHours: 24, commandPrefix: "!" };
+    expect(loadBotKnobs("/nonexistent", boot)).toEqual(boot);
+  });
+});
+
+describe("queue depth", () => {
+  it("drops the oldest queued message past the cap", async () => {
+    const cfg = await tempConfig({ maxQueueDepth: 2 });
+    const requests: Record<string, unknown>[] = [];
+    const { promise: releaseFirst, resolve: release } = Promise.withResolvers<void>();
+    let round = 0;
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+      requests.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+      round++;
+      if (round === 1) {
+        await releaseFirst;
+        return new Response(JSON.stringify({ id: "resp_1", output: decide("reply", { text: "first" }) }), {
+          status: 200,
+        });
+      }
+      return new Response(JSON.stringify({ id: `resp_${round}`, output: decide("reply", { text: "ok" }) }), {
+        status: 200,
+      });
+    }) as typeof fetch;
+
+    const fake = fakeAdapter();
+    const runtime = createBotRuntime(cfg, fake.adapter);
+    await runtime.start();
+    fake.inject(message({ id: "m1", text: "trigger" }));
+    while (requests.length === 0) await Promise.resolve();
+    for (const id of ["q1", "q2", "q3", "q4"]) fake.inject(message({ id, text: `queued ${id}` }));
+    release();
+    await fake.waitForSends(2);
+
+    const prompt = String((requests[1]?.input as { content: string }[])[0]?.content);
+    // Only the newest two survive the cap.
+    expect(prompt).toContain("queued q4");
+    expect(prompt).toContain("queued q3");
+    expect(prompt).not.toContain("queued q1");
+    await runtime.stop();
+  });
+});
+
 describe("loadBotConfig", () => {
   it("reads the env contract", () => {
     expect(
@@ -1048,6 +1396,7 @@ describe("loadBotConfig", () => {
       contextHours: 24,
       workspaceRoot: join(import.meta.dir, "..", "agent", "assistant", "user-" + keyHash("key")),
       stateFile: join(import.meta.dir, "..", "bot", "discord.json"),
+      agentDir: join(import.meta.dir, "..", "agent", "assistant"),
     });
   });
 

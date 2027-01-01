@@ -1,6 +1,6 @@
 import type { AgentTool } from "@mariozechner/pi-agent-core";
 import { StringEnum, Type, type Static } from "@mariozechner/pi-ai";
-import { storeMessageImages } from "./images.ts";
+import { storeMessageFiles, storeMessageImages } from "./images.ts";
 import type { BotAdapter, BotMessage, BotSend } from "./types.ts";
 
 /**
@@ -15,7 +15,11 @@ function result(value: Record<string, unknown>) {
   return { content: [{ type: "text" as const, text: JSON.stringify(value) }], details: {} };
 }
 
-function clip(message: BotMessage, imagePaths: string[] = []): Record<string, unknown> {
+function clip(
+  message: BotMessage,
+  imagePaths: string[] = [],
+  filePaths: { path: string; filename: string }[] = [],
+): Record<string, unknown> {
   return {
     id: message.id,
     author_id: message.authorId,
@@ -24,13 +28,38 @@ function clip(message: BotMessage, imagePaths: string[] = []): Record<string, un
     timestamp: message.timestamp,
     from_bot: message.fromBot === true,
     ...(imagePaths.length ? { image_paths: imagePaths } : {}),
+    ...(filePaths.length ? { file_paths: filePaths.map((file) => file.path) } : {}),
   };
 }
 
-/** Compact chat descriptor passed to the agent as context, not as tool output. */
-export function describeChat(messages: BotMessage[]): string {
+/** Character budget for the channel transcript handed to the agent each turn. */
+export const MAX_CHANNEL_CONTEXT_CHARS = 8_000;
+
+/**
+ * Compact chat transcript handed to the agent as context, not as tool output.
+ * Oldest lines are dropped first once the budget is spent: the newest messages
+ * are the ones a reply is most likely about. The last line is always kept,
+ * clipped if it alone exceeds the budget, so a turn never gets an empty window.
+ */
+export function describeChat(messages: BotMessage[], budgetChars = MAX_CHANNEL_CONTEXT_CHARS): string {
   if (!messages.length) return "(no previous messages in this chat)";
-  return messages.map((message) => `${message.authorName}: ${message.text}`).join("\n");
+  const lines = messages.map((message) => `${message.authorName}: ${message.text}`);
+  const kept: string[] = [];
+  let used = 0;
+  for (let index = lines.length - 1; index >= 0; index--) {
+    const line = lines[index]!;
+    // +1 for the newline joining this line to the ones already kept.
+    if (used + line.length + 1 > budgetChars) {
+      if (!kept.length) kept.push(line.slice(-budgetChars));
+      break;
+    }
+    kept.push(line);
+    used += line.length + 1;
+  }
+  kept.reverse();
+  const omitted = lines.length - kept.length;
+  const prefix = omitted > 0 ? `(${omitted} earlier message(s) omitted)\n` : "";
+  return `${prefix}${kept.join("\n")}`;
 }
 
 const BotHistoryParams = Type.Object({
@@ -62,11 +91,14 @@ const BotEditParams = Type.Object({
 });
 
 const BotDecisionParams = Type.Object({
-  action: StringEnum(["reply", "continue", "ignore"] as const, {
-    description: "reply: send `text`; continue: keep working, optionally leave a short `note`; ignore: do nothing",
+  action: StringEnum(["reply", "continue", "wrapup", "ignore"] as const, {
+    description:
+      "reply: send `text`; continue: keep working, optionally leave a short `note`; " +
+      "wrapup: you are about to send the final answer, so the chat shows a typing indicator until it lands, " +
+      "optionally with a short `note`; ignore: do nothing",
   }),
   text: Type.Optional(Type.String({ description: "Reply text when action=reply" })),
-  note: Type.Optional(Type.String({ description: "Short progress note when action=continue" })),
+  note: Type.Optional(Type.String({ description: "Short progress note when action=continue or wrapup" })),
 });
 
 type BotHistoryParams = Static<typeof BotHistoryParams>;
@@ -81,7 +113,8 @@ type BotDecisionParams = Static<typeof BotDecisionParams>;
 export function botTools(options: {
   adapter: BotAdapter;
   send: (chatId: string, message: BotSend) => Promise<string | null>;
-  maxHistory: number;
+  /** Read per call so a hot-reloaded knob takes effect without rebuilding the tools. */
+  maxHistory: () => number;
   /** Agent workspace where images from messages are stored for the agent to read; per chat. */
   workspaceRoot: (chatId: string) => string;
 }): AgentTool[] {
@@ -90,18 +123,19 @@ export function botTools(options: {
     label: "Bot History",
     description:
       "Read the previous n messages of a chat for context. Returns oldest-first messages with authors, ids, " +
-      "and workspace image paths for messages that carried images (read them with the read tool). " +
+      "and workspace paths for messages that carried images or files (read them with the read tool). " +
       "Use it before replying when you need context that is not in the prompt.",
     parameters: BotHistoryParams,
     execute: async (_toolCallId, params) => {
-      const limit = Math.max(1, Math.min(options.maxHistory, Math.floor(params.limit ?? options.maxHistory)));
+      const maxHistory = options.maxHistory();
+      const limit = Math.max(1, Math.min(maxHistory, Math.floor(params.limit ?? maxHistory)));
       const messages = await options.adapter.history(params.chat_id, limit);
       const clipped: Record<string, unknown>[] = [];
       for (const message of messages) {
-        const images = await storeMessageImages({ message, workspaceRoot: options.workspaceRoot(params.chat_id) }).catch(
-          () => [],
-        );
-        clipped.push(clip(message, images.map((image) => image.path)));
+        const workspaceRoot = options.workspaceRoot(params.chat_id);
+        const images = await storeMessageImages({ message, workspaceRoot }).catch(() => []);
+        const files = await storeMessageFiles({ message, workspaceRoot }).catch(() => []);
+        clipped.push(clip(message, images.map((image) => image.path), files));
       }
       return result({ success: true, chat_id: params.chat_id, messages: clipped });
     },
@@ -149,7 +183,7 @@ export function botTools(options: {
     description:
       "Decide what the bot does with the message that triggered this turn. " +
       "reply: answer the original text; continue: keep working on the task first and optionally post a short progress note; " +
-      "ignore: do nothing.",
+      "wrapup: you are finishing now, so the chat shows a typing indicator until the final reply lands; ignore: do nothing.",
     parameters: BotDecisionParams,
     execute: async () => result({ success: true }),
   };

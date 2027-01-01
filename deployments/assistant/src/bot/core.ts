@@ -2,7 +2,8 @@ import type { AgentTool } from "@mariozechner/pi-agent-core";
 import { BOT_USER_HEADER } from "../auth/users.ts";
 import { isRecord } from "../guards.ts";
 import { handleAdminCommand, isCommand } from "./admin.ts";
-import { storeMessageImages, workspaceForLinkedUser } from "./images.ts";
+import { loadBotKnobs } from "./config.ts";
+import { storeMessageFiles, storeMessageImages, workspaceForLinkedUser } from "./images.ts";
 import { BotStateStore } from "./store.ts";
 import { botToolDescriptors, botTools, describeChat, executeBotTool } from "./tools.ts";
 import { REACTION_FAILED, REACTION_READ } from "./types.ts";
@@ -11,6 +12,14 @@ import type { BotAdapter, BotConfig, BotMessage, BotSend } from "./types.ts";
 const MAX_REPLY_CHARS = 2_000;
 const MAX_PROGRESS_CHARS = 280;
 const MAX_ROUNDS = 16;
+/** Remember this many handled message ids per chat for replay suppression. */
+const MAX_HANDLED_IDS_PER_CHAT = 200;
+/** Messages one chat may queue behind an active turn; the oldest are dropped past this. */
+const MAX_QUEUE_DEPTH = 20;
+/** How long a finished turn waits for follow-up messages before merging them into one prompt. */
+const QUEUE_DEBOUNCE_MS = 1_500;
+/** Discord's typing indicator expires after ~10s, so it is renewed just under that. */
+const TYPING_RENEW_MS = 8_000;
 
 /**
  * True when a message should be handled by this bot at all: a one-to-one DM is
@@ -27,6 +36,7 @@ Only your text replies and \`bot_\` tool calls are visible to the chat: tool cal
 Decide with \`bot_decide\` what to do with the triggering message:
 - reply: answer the original text now, with \`text\`;
 - continue: keep working on the task first (the turn continues), optionally leave a short \`note\` shown as a progress update;
+- wrapup: you have everything you need and are writing the final answer now; the chat shows a typing indicator until it lands;
 - ignore: do nothing.
 Use \`bot_history\` with chat_id ${chatId} when you need older messages from this chat for context, and \`bot_send\` only to post somewhere else.
 This chat's conversation key is ${conversationKey}; turns in it are grouped by that key.
@@ -111,6 +121,8 @@ interface ActiveTurn {
   /** Same-chat messages received while this turn is running. */
   steering: BotMessage[];
   aborted: boolean;
+  /** Typing indicator timer, started once the agent signals it is wrapping up. */
+  typing?: Timer;
 }
 
 /** Per-channel hybrid context: a time window as the main conversation plus recent lines. */
@@ -132,7 +144,11 @@ export function splitContext(
   return { window, recent };
 }
 
-/** Extra context block injected into the user's latest prompt; may be irrelevant. */
+/**
+ * Extra context block injected into the user's latest prompt; may be irrelevant.
+ * Callers pass only messages the window did not already carry, so the same line
+ * is never sent twice.
+ */
 export function recentContextNote(recent: BotMessage[]): string {
   if (!recent.length) return "";
   return (
@@ -172,8 +188,32 @@ export interface BotRuntimeOptions {
 export function createBotRuntime(config: BotConfig, adapter: BotAdapter, options: BotRuntimeOptions = {}): BotRuntime {
   const active = new Map<string, ActiveTurn>();
   const queue = new Map<string, BotMessage[]>();
+  const drainTimers = new Map<string, Timer>();
   const store = new BotStateStore(config.stateFile);
   let turnCounter = 0;
+  // Boot values from the env; bot.yaml overrides them per message without a restart.
+  let knobs = {
+    historyLimit: config.historyLimit,
+    contextHours: config.contextHours,
+    commandPrefix: config.commandPrefix,
+  };
+  const refreshKnobs = (): void => {
+    knobs = loadBotKnobs(config.agentDir, knobs);
+  };
+  /** Handled message ids per chat, so a gateway replay cannot run one message twice. */
+  const handledIds = new Map<string, Set<string>>();
+  const seen = (chatId: string, messageId: string): boolean => {
+    const ids = handledIds.get(chatId) ?? new Set<string>();
+    handledIds.set(chatId, ids);
+    if (ids.has(messageId)) return true;
+    ids.add(messageId);
+    // Insertion order = arrival order: the oldest id is the first one iterated.
+    if (ids.size > MAX_HANDLED_IDS_PER_CHAT) {
+      const oldest = ids.values().next().value;
+      if (oldest !== undefined) ids.delete(oldest);
+    }
+    return false;
+  };
 
   /**
    * Posts a message, sharding text that exceeds the platform's limit into
@@ -203,9 +243,24 @@ export function createBotRuntime(config: BotConfig, adapter: BotAdapter, options
   const tools = botTools({
     adapter,
     send,
-    maxHistory: config.historyLimit,
+    maxHistory: () => knobs.historyLimit,
     workspaceRoot: (chatId) => activeWorkspaces.get(chatId) ?? config.workspaceRoot,
   });
+
+  /**
+   * Starts renewing the chat's typing indicator until the turn ends. Called only
+   * once the agent signals wrap-up, so the indicator means "answer incoming"
+   * instead of "still chewing".
+   */
+  const startTyping = (turn: ActiveTurn, chatId: string): void => {
+    if (turn.typing || !adapter.typing) return;
+    const ping = (): void => {
+      void adapter.typing!(chatId).catch(() => false);
+    };
+    ping();
+    turn.typing = setInterval(ping, TYPING_RENEW_MS);
+    turn.typing.unref?.();
+  };
 
   const postProgress = async (turn: ActiveTurn, chatId: string, note: string): Promise<void> => {
     const text = clipText(note, MAX_PROGRESS_CHARS);
@@ -244,6 +299,10 @@ export function createBotRuntime(config: BotConfig, adapter: BotAdapter, options
         } else if (action === "continue") {
           const note = typeof call.args.note === "string" ? call.args.note.trim() : "";
           if (note) await postProgress(turn, chatId, note).catch(() => undefined);
+        } else if (action === "wrapup") {
+          const note = typeof call.args.note === "string" ? call.args.note.trim() : "";
+          if (note) await postProgress(turn, chatId, note).catch(() => undefined);
+          startTyping(turn, chatId);
         } else if (action === "ignore") {
           finished = true;
         }
@@ -286,23 +345,58 @@ export function createBotRuntime(config: BotConfig, adapter: BotAdapter, options
   };
 
   /** Errors thrown before a turn's own try block must not vanish as unhandled rejections. */
-  const startTurn = (message: BotMessage): void => {
-    void runTurn(message).catch((error: unknown) => {
+  const startTurn = (message: BotMessage, merged: BotMessage[] = []): void => {
+    void runTurn(message, merged).catch((error: unknown) => {
       console.error(`[bot:${config.mode}] turn crashed before reaching the agent: ${String(error)}`);
     });
   };
 
+  /**
+   * Drains queued messages for a chat once the burst settles, so messages that
+   * arrived during the previous turn become one prompt with one reply instead
+   * of one turn each. The newest message is the trigger (its id carries the
+   * reaction and reply link); the earlier ones are attached to its prompt.
+   */
+  const scheduleDrain = (chatId: string): void => {
+    if (!queue.get(chatId)?.length) {
+      queue.delete(chatId);
+      return;
+    }
+    const timer = setTimeout(() => {
+      drainTimers.delete(chatId);
+      const pending = queue.get(chatId) ?? [];
+      queue.delete(chatId);
+      if (!pending.length) return;
+      const trigger = pending[pending.length - 1]!;
+      void startTurn(trigger, pending.slice(0, -1));
+    }, QUEUE_DEBOUNCE_MS);
+    timer.unref?.();
+    drainTimers.set(chatId, timer);
+  };
+
   /** Runs one queued message as a bot turn against the main API. */
-  const runTurn = async (message: BotMessage): Promise<void> => {
+  const runTurn = async (message: BotMessage, merged: BotMessage[] = []): Promise<void> => {
+    // chatId stays the origin channel: steering, queueing and reactions are keyed
+    // on it. In thread mode the answer itself goes to a fresh thread off the
+    // trigger, so the conversation stays out of the main channel.
     const chatId = message.chatId;
-    const chatState = store.chat(chatId);
+    let answerChatId = chatId;
+    if (store.chat(chatId).thread && adapter.createThread) {
+      const threadId = await adapter
+        .createThread(chatId, `bot: ${message.text}`.slice(0, 100) || "bot thread", message.id)
+        .catch(() => null);
+      if (threadId) answerChatId = threadId;
+    }
+    // The thread is its own conversation key, so it gets its own context chain
+    // instead of extending the channel's. Without a thread answerChatId === chatId.
+    const chatState = store.chat(answerChatId);
     // Unmapped whitelisted users run as a temp chat: no persisted chain.
     const linkedUser = store.linkedUser(message.authorId);
     const mapped = linkedUser !== undefined;
     const history = await adapter.history(chatId, 100).catch(() => [] as BotMessage[]);
     // Exclude the triggering message; it is the user prompt itself.
     const previous = history.filter((entry) => entry.id !== message.id);
-    const context = splitContext(previous, Date.now(), config.contextHours, config.historyLimit);
+    const context = splitContext(previous, Date.now(), knobs.contextHours, knobs.historyLimit);
     const turn: ActiveTurn = { turn: ++turnCounter, progressId: null, steering: [], aborted: false };
     active.set(chatId, turn);
     console.log(
@@ -344,10 +438,16 @@ export function createBotRuntime(config: BotConfig, adapter: BotAdapter, options
     );
     activeWorkspaces.set(chatId, workspaceRoot);
     const inlineImages = await storeMessageImages({ message, workspaceRoot });
+    // Non-image files are saved now, while the platform's signed URL is still valid.
+    const storedFiles = await storeMessageFiles({ message, workspaceRoot }).catch(() => []);
     const recentImageCount = context.recent.filter((entry) => (entry.attachments ?? []).length > 0).length;
-    const workspaceNote = inlineImages.length
-      ? `\n\nAttached images (also saved in your workspace for look-around):\n${inlineImages
-          .map((image) => `- ${image.path}`)
+    const attachedPaths = [
+      ...inlineImages.map((image) => image.path),
+      ...storedFiles.map((file) => file.path),
+    ];
+    const workspaceNote = attachedPaths.length
+      ? `\n\nAttached files (saved in your workspace for look-around):\n${attachedPaths
+          .map((path) => `- ${path}`)
           .join("\n")}`
       : "";
 
@@ -358,11 +458,20 @@ export function createBotRuntime(config: BotConfig, adapter: BotAdapter, options
     let previousResponseId = mapped
       ? (store.lastResponse(chatState.conversationKey, actingUser) ?? undefined)
       : undefined;
-    const recentNote = recentContextNote(context.recent);
+    // The note exists for context the 24h window misses; lines already in the
+    // window are sent once, in the window itself.
+    const windowIds = new Set(context.window.map((entry) => entry.id));
+    const recentNote = recentContextNote(context.recent.filter((entry) => !windowIds.has(entry.id)));
     const promptText =
       `[bot ${config.mode} chat ${chatId} conversation ${chatState.conversationKey}] ` +
-      `${message.authorName} (${message.authorId}) wrote:\n${message.text}\n\n` +
-      `Channel conversation from the last ${hoursLabel(config.contextHours)} (oldest first):\n${describeChat(context.window)}` +
+      `${message.authorName} (${message.authorId}) wrote:\n${message.text}\n` +
+      (merged.length
+        ? `\nAlso sent in this chat while you were busy (oldest first), answer them together:\n${merged
+            .map((entry) => `${entry.authorName} (${entry.authorId}): ${entry.text}`)
+            .join("\n")}\n`
+        : "") +
+      "\n" +
+      `Channel conversation from the last ${hoursLabel(knobs.contextHours)} (oldest first):\n${describeChat(context.window)}` +
       (recentNote ? `\n\n${recentNote}` : "") +
       (recentImageCount ? `\n\n[images] ${recentImageCount} recent message(s) in this channel carry images; fetch them with bot_history to see their file paths.` : "") +
       replyNote +
@@ -416,7 +525,7 @@ export function createBotRuntime(config: BotConfig, adapter: BotAdapter, options
               stream: false,
               // Temp chat for unmapped users: nothing is persisted server-side.
               store: mapped,
-              instructions: botInstructions(config.mode, chatId, chatState.conversationKey),
+              instructions: botInstructions(config.mode, answerChatId, chatState.conversationKey),
               ...(previousResponseId ? { previous_response_id: previousResponseId } : {}),
             }),
           });
@@ -449,7 +558,7 @@ export function createBotRuntime(config: BotConfig, adapter: BotAdapter, options
           finished = true;
           break;
         }
-        const result = await runToolCalls(calls, turn, chatId, message.id);
+        const result = await runToolCalls(calls, turn, answerChatId, message.id);
         replied = replied || result.replied;
         finished = result.finished;
         if (finished) break;
@@ -460,8 +569,8 @@ export function createBotRuntime(config: BotConfig, adapter: BotAdapter, options
       }
       // A plain text answer with no explicit decision still answers the original text.
       if (!replied && lastText.trim()) {
-        await send(chatId, { text: lastText, replyTo: message.id }).catch((error: unknown) => {
-          console.error(`[bot:${config.mode}] reply delivery failed for chat ${chatId}: ${String(error)}`);
+        await send(answerChatId, { text: lastText, replyTo: message.id }).catch((error: unknown) => {
+          console.error(`[bot:${config.mode}] reply delivery failed for chat ${answerChatId}: ${String(error)}`);
           return null;
         });
       }
@@ -471,6 +580,7 @@ export function createBotRuntime(config: BotConfig, adapter: BotAdapter, options
         console.error(`[bot:${config.mode}] turn failed for chat ${chatId}: ${String(error)}`);
       }
     } finally {
+      clearInterval(turn.typing);
       if (reacting) {
         await react(REACTION_READ, true);
         if (failed && !turn.aborted) await react(REACTION_FAILED);
@@ -480,21 +590,25 @@ export function createBotRuntime(config: BotConfig, adapter: BotAdapter, options
       // Messages that arrived during the turn but were never injected steer the
       // next turn instead of being lost.
       if (turn.steering.length) {
-        // Keep steering that never reached the model ahead of newer queued messages.
-        queue.set(chatId, [...turn.steering, ...(queue.get(chatId) ?? [])]);
+        // Keep steering that never reached the model ahead of newer queued messages,
+        // under the same depth cap so a burst cannot outgrow it either way.
+        const merged = [...turn.steering, ...(queue.get(chatId) ?? [])];
+        const maxDepth = Math.max(1, config.maxQueueDepth ?? MAX_QUEUE_DEPTH);
+        queue.set(chatId, merged.slice(-maxDepth));
       }
-      const next = queue.get(chatId)?.shift();
-      if (next) void startTurn(next);
-      else queue.delete(chatId);
+      scheduleDrain(chatId);
     }
   };
 
   const onMessage = (message: BotMessage): void => {
     if (message.fromBot || !message.text.trim()) return;
+    // A gateway reconnect can replay messages the runtime already handled.
+    if (seen(message.chatId, message.id)) return;
+    refreshKnobs();
 
     // Admin commands work wherever the bot is present, independent of mentions.
-    if (isCommand(message, config.commandPrefix)) {
-      const result = handleAdminCommand({ message, config, store });
+    if (isCommand(message, knobs.commandPrefix)) {
+      const result = handleAdminCommand({ message, config: { ...config, commandPrefix: knobs.commandPrefix }, store });
       if (result.handled) {
         if (result.reply) {
           void send(message.chatId, { text: result.reply, replyTo: message.id }).catch((error: unknown) =>
@@ -519,6 +633,12 @@ export function createBotRuntime(config: BotConfig, adapter: BotAdapter, options
     }
     const list = queue.get(message.chatId) ?? [];
     list.push(message);
+    // A chat that floods the bot while a turn runs must not grow a queue forever.
+    const maxDepth = Math.max(1, config.maxQueueDepth ?? MAX_QUEUE_DEPTH);
+    while (list.length > maxDepth) {
+      const dropped = list.shift();
+      console.warn(`[bot:${config.mode}] queue full in chat ${message.chatId}, dropped message ${dropped?.id ?? "?"}`);
+    }
     queue.set(message.chatId, list);
     // Shift the starting message out so the turn's cleanup does not run it twice.
     if (list.length === 1) void startTurn(list.shift()!);
@@ -535,6 +655,8 @@ export function createBotRuntime(config: BotConfig, adapter: BotAdapter, options
     stop: async () => {
       for (const turn of active.values()) turn.aborted = true;
       active.clear();
+      for (const timer of drainTimers.values()) clearTimeout(timer);
+      drainTimers.clear();
       await adapter.stop();
     },
   };

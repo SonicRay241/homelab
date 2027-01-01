@@ -68,6 +68,10 @@ export interface BotAdapter {
   edit?(chatId: string, messageId: string, text: string): Promise<boolean>;
   /** Optional reaction on a message: add `emoji` (unicode) or remove it when `remove` is true. */
   react?(chatId: string, messageId: string, emoji: string, remove?: boolean): Promise<boolean>;
+  /** Optional "typing…" indicator in a chat; the platform expires it on its own. */
+  typing?(chatId: string): Promise<boolean>;
+  /** Optional thread creation off `messageId`; returns the new chat/thread id. */
+  createThread?(chatId: string, name: string, messageId: string): Promise<string | null>;
 }
 
 /** Status reactions the bot shows on a message it has read. */
@@ -78,6 +82,7 @@ export const REACTION_FAILED = "❌";
 export type BotDecision =
   | { action: "reply"; text: string }
   | { action: "continue"; note?: string }
+  | { action: "wrapup"; note?: string }
   | { action: "ignore" };
 
 export interface BotConfig {
@@ -96,6 +101,10 @@ export interface BotConfig {
   contextHours: number;
   /** Agent workspace for the bot's pi user; images are stored here for look-around. */
   workspaceRoot: string;
+  /** How many messages a chat may queue while a turn runs before the oldest is dropped. */
+  maxQueueDepth?: number;
   /** JSON file holding links, allowlists and per-chat conversation state. */
   stateFile: string;
+  /** Agent directory; `<agentDir>/bot.yaml` is re-read per message for hot knobs. */
+  agentDir: string;
 }

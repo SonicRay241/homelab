@@ -35,6 +35,10 @@ const ALLOWED_KEYS = new Set([
   "allowedReasoningEfforts",
   "shell",
   "tools",
+  // Bot-mode knobs: read hot by the bot process itself from this same file.
+  "botHistoryLimit",
+  "botContextHours",
+  "botCommandPrefix",
 ]);
 
 export interface AgentOverrides {
