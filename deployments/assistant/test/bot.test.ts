@@ -730,6 +730,28 @@ describe("vision", () => {
     await runtime.stop();
   });
 
+  it("saves a non-image attachment into the workspace and names it in the prompt", async () => {
+    const cfg = await tempConfig();
+    const stub = stubAgent([{ id: "resp_1", output: decide("reply", { text: "got the log" }) }]);
+    const fake = fakeAdapter();
+    const runtime = createBotRuntime(cfg, fake.adapter);
+    await runtime.start();
+    fake.inject(
+      message({
+        id: "m1",
+        text: "what is wrong here?",
+        attachments: [{ filename: "error.log", mimeType: "text/plain", text: "line one\nline two" }],
+      }),
+    );
+    await fake.waitForSends(1);
+
+    const prompt = String((stub.requests[0]?.input as { content: unknown }[])[0]?.content);
+    expect(prompt).toContain("bot-files/c1/m1-0-error.log");
+    const stored = await Bun.file(join(cfg.workspaceRoot, "bot-files/c1/m1-0-error.log")).text();
+    expect(stored).toBe("line one\nline two");
+    await runtime.stop();
+  });
+
   it("reports workspace paths for images in bot_history", async () => {
     const cfg = await tempConfig();
     const requests: Record<string, unknown>[] = [];

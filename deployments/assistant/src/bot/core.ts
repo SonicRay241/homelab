@@ -2,7 +2,7 @@ import type { AgentTool } from "@mariozechner/pi-agent-core";
 import { BOT_USER_HEADER } from "../auth/users.ts";
 import { isRecord } from "../guards.ts";
 import { handleAdminCommand, isCommand } from "./admin.ts";
-import { storeMessageImages, workspaceForLinkedUser } from "./images.ts";
+import { storeMessageFiles, storeMessageImages, workspaceForLinkedUser } from "./images.ts";
 import { BotStateStore } from "./store.ts";
 import { botToolDescriptors, botTools, describeChat, executeBotTool } from "./tools.ts";
 import { REACTION_FAILED, REACTION_READ } from "./types.ts";
@@ -414,10 +414,16 @@ export function createBotRuntime(config: BotConfig, adapter: BotAdapter, options
     );
     activeWorkspaces.set(chatId, workspaceRoot);
     const inlineImages = await storeMessageImages({ message, workspaceRoot });
+    // Non-image files are saved now, while the platform's signed URL is still valid.
+    const storedFiles = await storeMessageFiles({ message, workspaceRoot }).catch(() => []);
     const recentImageCount = context.recent.filter((entry) => (entry.attachments ?? []).length > 0).length;
-    const workspaceNote = inlineImages.length
-      ? `\n\nAttached images (also saved in your workspace for look-around):\n${inlineImages
-          .map((image) => `- ${image.path}`)
+    const attachedPaths = [
+      ...inlineImages.map((image) => image.path),
+      ...storedFiles.map((file) => file.path),
+    ];
+    const workspaceNote = attachedPaths.length
+      ? `\n\nAttached files (saved in your workspace for look-around):\n${attachedPaths
+          .map((path) => `- ${path}`)
           .join("\n")}`
       : "";
 

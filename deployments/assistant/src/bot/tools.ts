@@ -1,6 +1,6 @@
 import type { AgentTool } from "@mariozechner/pi-agent-core";
 import { StringEnum, Type, type Static } from "@mariozechner/pi-ai";
-import { storeMessageImages } from "./images.ts";
+import { storeMessageFiles, storeMessageImages } from "./images.ts";
 import type { BotAdapter, BotMessage, BotSend } from "./types.ts";
 
 /**
@@ -15,7 +15,11 @@ function result(value: Record<string, unknown>) {
   return { content: [{ type: "text" as const, text: JSON.stringify(value) }], details: {} };
 }
 
-function clip(message: BotMessage, imagePaths: string[] = []): Record<string, unknown> {
+function clip(
+  message: BotMessage,
+  imagePaths: string[] = [],
+  filePaths: { path: string; filename: string }[] = [],
+): Record<string, unknown> {
   return {
     id: message.id,
     author_id: message.authorId,
@@ -24,6 +28,7 @@ function clip(message: BotMessage, imagePaths: string[] = []): Record<string, un
     timestamp: message.timestamp,
     from_bot: message.fromBot === true,
     ...(imagePaths.length ? { image_paths: imagePaths } : {}),
+    ...(filePaths.length ? { file_paths: filePaths.map((file) => file.path) } : {}),
   };
 }
 
@@ -117,7 +122,7 @@ export function botTools(options: {
     label: "Bot History",
     description:
       "Read the previous n messages of a chat for context. Returns oldest-first messages with authors, ids, " +
-      "and workspace image paths for messages that carried images (read them with the read tool). " +
+      "and workspace paths for messages that carried images or files (read them with the read tool). " +
       "Use it before replying when you need context that is not in the prompt.",
     parameters: BotHistoryParams,
     execute: async (_toolCallId, params) => {
@@ -125,10 +130,10 @@ export function botTools(options: {
       const messages = await options.adapter.history(params.chat_id, limit);
       const clipped: Record<string, unknown>[] = [];
       for (const message of messages) {
-        const images = await storeMessageImages({ message, workspaceRoot: options.workspaceRoot(params.chat_id) }).catch(
-          () => [],
-        );
-        clipped.push(clip(message, images.map((image) => image.path)));
+        const workspaceRoot = options.workspaceRoot(params.chat_id);
+        const images = await storeMessageImages({ message, workspaceRoot }).catch(() => []);
+        const files = await storeMessageFiles({ message, workspaceRoot }).catch(() => []);
+        clipped.push(clip(message, images.map((image) => image.path), files));
       }
       return result({ success: true, chat_id: params.chat_id, messages: clipped });
     },

@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { keyHash } from "../auth/users.ts";
@@ -75,6 +76,10 @@ export async function storeImage(options: {
 }
 
 async function fetchAttachment(attachment: BotAttachment): Promise<Uint8Array | null> {
+  if (typeof attachment.text === "string") {
+    const bytes = new TextEncoder().encode(attachment.text);
+    return bytes.byteLength <= MAX_SOURCE_BYTES ? bytes : null;
+  }
   if (typeof attachment.base64 === "string") {
     try {
       const bytes = Uint8Array.from(atob(attachment.base64), (char) => char.charCodeAt(0));
@@ -88,6 +93,61 @@ async function fetchAttachment(attachment: BotAttachment): Promise<Uint8Array | 
   if (!response?.ok) return null;
   const bytes = new Uint8Array(await response.arrayBuffer());
   return bytes.byteLength <= MAX_SOURCE_BYTES ? bytes : null;
+}
+
+/** Non-image attachments kept per message, and the byte budgets that bound one upload. */
+export const MAX_ATTACHMENTS_PER_MESSAGE = 8;
+const MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024;
+const MAX_ATTACHMENT_TOTAL_BYTES = 25 * 1024 * 1024;
+
+/** Workspace-relative path a stored attachment lives at; deterministic so lookups need no index. */
+export function attachmentPath(chatId: string, messageId: string, index: number, filename: string): string {
+  const safeName = filename.replace(/[^A-Za-z0-9._-]/g, "_").slice(-80) || "file";
+  return join("bot-files", chatId.replace(/[^A-Za-z0-9_-]/g, "_"), `${messageId.replace(/[^A-Za-z0-9_-]/g, "_")}-${index}-${safeName}`);
+}
+
+/** True when the attachment was already saved to the workspace on an earlier turn. */
+export function storedAttachmentExists(
+  workspaceRoot: string,
+  chatId: string,
+  messageId: string,
+  index: number,
+  filename: string,
+): boolean {
+  return existsSync(join(workspaceRoot, attachmentPath(chatId, messageId, index, filename)));
+}
+
+/**
+ * Saves every non-image attachment of a message into the agent workspace before
+ * the platform's signed URL expires (Discord CDN links die in ~24h, so a later
+ * `bot_history` re-fetch would 404). Images are handled by `storeMessageImages`.
+ */
+export async function storeMessageFiles(options: {
+  message: BotMessage;
+  workspaceRoot: string;
+}): Promise<{ path: string; filename: string }[]> {
+  const { message, workspaceRoot } = options;
+  const files: { path: string; filename: string }[] = [];
+  let total = 0;
+  const attachments = (message.attachments ?? [])
+    .filter((attachment) => !isImageMime(attachment.mimeType ?? ""))
+    .slice(0, MAX_ATTACHMENTS_PER_MESSAGE);
+  for (const [index, attachment] of attachments.entries()) {
+    const relative = attachmentPath(message.chatId, message.id, index, attachment.filename);
+    const target = join(workspaceRoot, relative);
+    if (existsSync(target)) {
+      files.push({ path: relative, filename: attachment.filename });
+      continue;
+    }
+    const bytes = await fetchAttachment(attachment).catch(() => null);
+    if (!bytes || bytes.byteLength > MAX_ATTACHMENT_BYTES) continue;
+    if (total + bytes.byteLength > MAX_ATTACHMENT_TOTAL_BYTES) break;
+    total += bytes.byteLength;
+    await mkdir(dirname(target), { recursive: true });
+    await writeFile(target, bytes);
+    files.push({ path: relative, filename: attachment.filename });
+  }
+  return files;
 }
 
 /** True when a message carries at least one image attachment. */
