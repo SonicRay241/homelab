@@ -12,27 +12,25 @@ export interface BotKnobs {
   commandPrefix: string;
 }
 
-/** Bot-owned file next to the agent's config.yaml; the API's strict config.yaml is left alone. */
-export const BOT_KNOBS_FILE = "bot.yaml";
-
 /**
- * Re-reads the bot's tuning knobs from `<agentDir>/bot.yaml` on every message,
- * so a context-window tweak needs no restart. A missing file or a bad value
- * keeps the boot value from the env. Lives in its own file because the API
- * reads `<agentDir>/config.yaml` with a strict key allowlist.
+ * Re-reads the bot's tuning knobs from `<agentDir>/config.yaml` on every
+ * message, the way the tool scope is hot-read, so a context-window tweak needs
+ * no bot restart. A missing file or a bad value keeps the boot value from the
+ * env. The three keys are in the API's own allowlist (`agent-config.ts`), so a
+ * bot knob never makes the shared config.yaml invalid for the API.
  */
 export function loadBotKnobs(agentDir: string, fallback: BotKnobs): BotKnobs {
-  const file = join(agentDir, BOT_KNOBS_FILE);
+  const file = join(agentDir, "config.yaml");
   if (!existsSync(file)) return fallback;
   try {
     const parsed: unknown = Bun.YAML.parse(readFileSync(file, "utf8")) ?? {};
     if (!isRecord(parsed)) return fallback;
     const next: BotKnobs = { ...fallback };
-    const historyLimit = Number(parsed.historyLimit);
+    const historyLimit = Number(parsed.botHistoryLimit);
     if (Number.isFinite(historyLimit) && historyLimit > 0) next.historyLimit = Math.min(100, Math.floor(historyLimit));
-    const contextHours = Number(parsed.contextHours);
+    const contextHours = Number(parsed.botContextHours);
     if (Number.isFinite(contextHours) && contextHours > 0) next.contextHours = Math.min(168, Math.floor(contextHours));
-    const commandPrefix = typeof parsed.commandPrefix === "string" ? parsed.commandPrefix.trim() : "";
+    const commandPrefix = typeof parsed.botCommandPrefix === "string" ? parsed.botCommandPrefix.trim() : "";
     if (commandPrefix) next.commandPrefix = commandPrefix;
     return next;
   } catch (error) {

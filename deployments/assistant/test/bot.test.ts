@@ -1313,9 +1313,9 @@ describe("thread mode", () => {
 });
 
 describe("hot bot knobs", () => {
-  it("picks up a contextHours change from bot.yaml without a restart", async () => {
+  it("picks up a botContextHours change from config.yaml without a restart", async () => {
     const cfg = await tempConfig({ historyLimit: 5, contextHours: 24 });
-    writeFileSync(join(cfg.agentDir, "bot.yaml"), "contextHours: 1\n");
+    writeFileSync(join(cfg.agentDir, "config.yaml"), "botContextHours: 1\n");
     const stub = stubAgent([{ id: "resp_1", output: decide("reply", { text: "ok" }) }]);
     // A message 2 hours old: inside the 24h boot window, outside the 1h knob.
     const fake = fakeAdapter([message({ id: "m0", text: "two-hours-ago", timestamp: Date.now() - 2 * 3_600_000 })]);
@@ -1329,7 +1329,7 @@ describe("hot bot knobs", () => {
     await runtime.stop();
   });
 
-  it("keeps the boot value when bot.yaml is missing", () => {
+  it("keeps the boot value when config.yaml is missing", () => {
     const boot = { historyLimit: 20, contextHours: 24, commandPrefix: "!" };
     expect(loadBotKnobs("/nonexistent", boot)).toEqual(boot);
   });

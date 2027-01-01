@@ -387,7 +387,9 @@ export function createBotRuntime(config: BotConfig, adapter: BotAdapter, options
         .catch(() => null);
       if (threadId) answerChatId = threadId;
     }
-    const chatState = store.chat(chatId);
+    // The thread is its own conversation key, so it gets its own context chain
+    // instead of extending the channel's. Without a thread answerChatId === chatId.
+    const chatState = store.chat(answerChatId);
     // Unmapped whitelisted users run as a temp chat: no persisted chain.
     const linkedUser = store.linkedUser(message.authorId);
     const mapped = linkedUser !== undefined;
@@ -523,7 +525,7 @@ export function createBotRuntime(config: BotConfig, adapter: BotAdapter, options
               stream: false,
               // Temp chat for unmapped users: nothing is persisted server-side.
               store: mapped,
-              instructions: botInstructions(config.mode, chatId, chatState.conversationKey),
+              instructions: botInstructions(config.mode, answerChatId, chatState.conversationKey),
               ...(previousResponseId ? { previous_response_id: previousResponseId } : {}),
             }),
           });
