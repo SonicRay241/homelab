@@ -169,8 +169,10 @@ without a restart (a broken file keeps the last good scope and logs why):
   still be executed, so treat it as accident prevention, not isolation.
 - `tools.allow` names the only tools the model is offered; empty means everything not denied.
   Names are written without the `server_` prefix (`memory`, `skill_read`); a trailing `*` is
-  a prefix wildcard. `tools.deny` always wins. An entry matching nothing is reported as a
-  misconfiguration instead of being ignored.
+  a prefix wildcard. An MCP server can be named by its short form (`dokploy`) to allow all of
+  its tools, or by the full wire name (`mcp__dokploy_application_one`). `tools.deny` always
+  wins. An entry matching nothing is reported as a misconfiguration, and logged, instead of
+  being ignored.
 - `tools.mcpDeny` lists MCP server names whose tools are hidden.
 - A restricted agent's system prompt carries a `# Tools available in this conversation`
   block listing exactly the tools it has, and the block is rebuilt each turn so it never
@@ -178,7 +180,8 @@ without a restart (a broken file keeps the last good scope and logs why):
 - `.env` is still required: `BASE_API_URL`, `API_KEY`, and `MODEL` are the defaults.
 - Missing file or unset keys fall back to `.env`.
 - The file is read once at startup for the backend/compatibility keys; restart to apply those.
-  The capability keys (`shell`, `tools`) are re-read on every request.
+  The capability keys (`shell`, `tools`) and the bot knobs (`botHistoryLimit`,
+  `botContextHours`, `botCommandPrefix`) are re-read on every request / bot message.
 - Unknown keys, non-string values, and empty values fail startup instead of being ignored.
 - `maxTokens` is a positive integer and sets the output cap declared on the agent's model (and
   advertised as `max_output_tokens`); default `MAX_TOKENS`, which defaults to `CONTEXT_WINDOW`
@@ -733,14 +736,21 @@ The bot sends each inbound message to `/v1/responses` with the agent's `bot_*` c
 executes them inline: `bot_history` reads the previous n messages of a chat, `bot_send` posts a
 message (optionally with file attachments as text, base64, or a URL), `bot_edit` edits one, and
 `bot_decide` tells the bot whether to reply to the original text, keep working first (with an
-optional short progress note), or ignore it. Only decisions and text reach the chat; reasoning,
-tool calls, and traces are stripped. Messages arriving in the same chat while a turn is active are
-injected as steering into that turn instead of starting another one.
+optional short progress note), signal wrap-up (the final answer is being written), or ignore it.
+Only decisions and text reach the chat; reasoning, tool calls, and traces are stripped. Messages
+arriving in the same chat while a turn is active are injected as steering into that turn instead
+of starting another one.
+
+Messages that arrive while a turn runs are merged: once the turn ends the bot waits briefly for
+the burst to settle, then answers the whole batch in one turn, with the newest message as the
+trigger. A gateway replay of an already-handled message id is ignored, and a chat can queue at
+most 20 messages behind a running turn before the oldest are dropped.
 
 Context is per channel: the prompt carries the channel's last `BOT_CONTEXT_HOURS` (24h) of messages
-as the main conversation, plus a non-authoritative note with the last `BOT_HISTORY_LIMIT` (20)
-messages, labelled as possibly irrelevant. Another channel's history is never included unless the
-agent fetches it with `bot_history`.
+as the main conversation, trimmed to the newest ~8k characters (older lines are dropped and the
+count is named), plus a non-authoritative note with the last `BOT_HISTORY_LIMIT` (20) messages
+that the window did not already carry, labelled as possibly irrelevant. Another channel's history is
+never included unless the agent fetches it with `bot_history`.
 
 Per-chat conversation: each chat has a conversation key (its chat id by default) and the bot
 continues that key's last response, so channels stay separate by default. `!conv <key>` shares a
@@ -770,6 +780,13 @@ Status reactions (where the adapter supports them): the bot reacts 👀 to the t
 it works, clears it when the reply is posted, and swaps it for ❌ if the turn fails. An adapter
 implements this with the optional `react(chatId, messageId, emoji, remove)` method.
 
+Typing indicator: once the agent signals wrap-up through `bot_decide`, the bot shows the chat's
+typing indicator (renewed every 8s) until the final reply lands, so 👀 means "still working" and
+typing means "answer incoming". An adapter implements this with the optional `typing(chatId)`
+method. `!thread` (owner only) makes a chat start a thread off the triggering message and answer
+there, with the thread as its own conversation key; an adapter implements this with the optional
+`createThread(chatId, name, messageId)` method.
+
 Replying to a message when pinging the bot adds that message as extra context: adapters set
 `replyToMessageId` (Discord reads `message_reference`/`referenced_message`), and the runtime
 resolves the target from fetched history first, then via the adapter's optional `message(chatId, id)`
@@ -781,7 +798,10 @@ Images: an image attached to the triggering message is compressed to a max 1024p
 agent's workspace under `bot-images/<chat-id>/`, and inlined into the prompt (up to 4 per message).
 The agent can read the saved files later with its `read` tool (image files return image content).
 Images on earlier messages are not inlined; the prompt notes they exist and `bot_history` reports
-their workspace paths on demand. Set `BOT_WORKSPACE` to override where images are stored; by
+their workspace paths on demand. Non-image attachments are saved to `bot-files/<chat-id>/` in the
+same workspace when the message is handled, so a platform whose attachment URLs expire (Discord)
+still lets the agent read them later; the prompt and `bot_history` both report the saved paths.
+Set `BOT_WORKSPACE` to override where images are stored; by
 default it is the workspace of the bot key's pi user under `agent/<BOT_AGENT>/user-<keyhash>`. The
 agent's model must accept image input (`vision: true` in its `config.yaml`).
 

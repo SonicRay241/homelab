@@ -37,3 +37,7 @@
 #   - low
 #   - medium
 #   - high
+# Bot-mode knobs, re-read by the bot process on every message (no restart).
+# botHistoryLimit: 20
+# botContextHours: 24
+# botCommandPrefix: "!"
