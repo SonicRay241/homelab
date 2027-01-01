@@ -9,6 +9,7 @@ import { createDiscordAdapter } from "../src/bot/discord.ts";
 import { BotStateStore } from "../src/bot/store.ts";
 import { keyHash } from "../src/auth/users.ts";
 import { workspaceForLinkedUser } from "../src/bot/images.ts";
+import { describeChat } from "../src/bot/tools.ts";
 import type { BotAdapter, BotConfig, BotMessage, BotSend } from "../src/bot/types.ts";
 
 const dirs: string[] = [];
@@ -699,6 +700,35 @@ describe("hybrid context", () => {
     // The month-old message is outside the 24h window but still in the last-20 note.
     expect(prompt).toContain("may or may not be relevant");
     expect(prompt).toContain("a month ago");
+    await runtime.stop();
+  });
+
+  it("caps the transcript at the character budget, dropping the oldest lines", () => {
+    const messages = [1, 2, 3, 4].map((n) => message({ id: `m${n}`, text: `line-${n}` }));
+    const full = describeChat(messages, 10_000);
+    expect(full).toBe("alice: line-1\nalice: line-2\nalice: line-3\nalice: line-4");
+    // Two lines fit (13 chars each + newline): the newest two survive.
+    const capped = describeChat(messages, 30);
+    expect(capped).toContain("line-4");
+    expect(capped).toContain("line-3");
+    expect(capped).not.toContain("line-1");
+    expect(capped).toContain("2 earlier message(s) omitted");
+  });
+
+  it("sends a window message once, not again in the recent note", async () => {
+    const cfg = await tempConfig();
+    const stub = stubAgent([{ id: "resp_1", output: decide("reply", { text: "ok" }) }]);
+    const now = Date.now();
+    const fake = fakeAdapter([message({ id: "m0", text: "unique-marker", timestamp: now - 60_000 })]);
+    const runtime = createBotRuntime(cfg, fake.adapter);
+    await runtime.start();
+    fake.inject(message({ id: "m1", text: "what was said?" }));
+    await fake.waitForSends(1);
+
+    const prompt = String((stub.requests[0]?.input as { content: string }[])[0]?.content);
+    expect(prompt.split("unique-marker")).toHaveLength(2);
+    // Inside the window, so no separate non-authoritative note is sent.
+    expect(prompt).not.toContain("may or may not be relevant");
     await runtime.stop();
   });
 

@@ -132,7 +132,11 @@ export function splitContext(
   return { window, recent };
 }
 
-/** Extra context block injected into the user's latest prompt; may be irrelevant. */
+/**
+ * Extra context block injected into the user's latest prompt; may be irrelevant.
+ * Callers pass only messages the window did not already carry, so the same line
+ * is never sent twice.
+ */
 export function recentContextNote(recent: BotMessage[]): string {
   if (!recent.length) return "";
   return (
@@ -358,7 +362,10 @@ export function createBotRuntime(config: BotConfig, adapter: BotAdapter, options
     let previousResponseId = mapped
       ? (store.lastResponse(chatState.conversationKey, actingUser) ?? undefined)
       : undefined;
-    const recentNote = recentContextNote(context.recent);
+    // The note exists for context the 24h window misses; lines already in the
+    // window are sent once, in the window itself.
+    const windowIds = new Set(context.window.map((entry) => entry.id));
+    const recentNote = recentContextNote(context.recent.filter((entry) => !windowIds.has(entry.id)));
     const promptText =
       `[bot ${config.mode} chat ${chatId} conversation ${chatState.conversationKey}] ` +
       `${message.authorName} (${message.authorId}) wrote:\n${message.text}\n\n` +

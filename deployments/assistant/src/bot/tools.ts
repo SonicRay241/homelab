@@ -27,10 +27,34 @@ function clip(message: BotMessage, imagePaths: string[] = []): Record<string, un
   };
 }
 
-/** Compact chat descriptor passed to the agent as context, not as tool output. */
-export function describeChat(messages: BotMessage[]): string {
+/** Character budget for the channel transcript handed to the agent each turn. */
+export const MAX_CHANNEL_CONTEXT_CHARS = 8_000;
+
+/**
+ * Compact chat transcript handed to the agent as context, not as tool output.
+ * Oldest lines are dropped first once the budget is spent: the newest messages
+ * are the ones a reply is most likely about. The last line is always kept,
+ * clipped if it alone exceeds the budget, so a turn never gets an empty window.
+ */
+export function describeChat(messages: BotMessage[], budgetChars = MAX_CHANNEL_CONTEXT_CHARS): string {
   if (!messages.length) return "(no previous messages in this chat)";
-  return messages.map((message) => `${message.authorName}: ${message.text}`).join("\n");
+  const lines = messages.map((message) => `${message.authorName}: ${message.text}`);
+  const kept: string[] = [];
+  let used = 0;
+  for (let index = lines.length - 1; index >= 0; index--) {
+    const line = lines[index]!;
+    // +1 for the newline joining this line to the ones already kept.
+    if (used + line.length + 1 > budgetChars) {
+      if (!kept.length) kept.push(line.slice(-budgetChars));
+      break;
+    }
+    kept.push(line);
+    used += line.length + 1;
+  }
+  kept.reverse();
+  const omitted = lines.length - kept.length;
+  const prefix = omitted > 0 ? `(${omitted} earlier message(s) omitted)\n` : "";
+  return `${prefix}${kept.join("\n")}`;
 }
 
 const BotHistoryParams = Type.Object({
