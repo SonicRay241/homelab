@@ -765,6 +765,10 @@ export async function runResponse(options: RunOptions): Promise<Record<string, u
   ].filter((tool) => toolAllowed(toolScope, tool.name));
   const unmatched = unmatchedAllowEntries(toolScope, serverTools.map((tool) => tool.name));
   if (unmatched.length) {
+    // A typo in tools.allow is a config bug: log it so it is not only a bare 500.
+    console.error(
+      `[capabilities] agent ${config.agentId}: tools.allow names unknown tools: ${unmatched.join(", ")}`,
+    );
     throw new RequestError(
       `config.yaml toolAllow names tools this agent does not have: ${unmatched.join(", ")}`,
       500,

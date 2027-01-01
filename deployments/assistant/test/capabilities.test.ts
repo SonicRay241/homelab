@@ -48,6 +48,19 @@ describe("tool scope", () => {
     expect(mcpToolDenied(denied, "server_memory")).toBe(false);
   });
 
+  it("allows every tool of an MCP server named by its short form", () => {
+    const allow = scope({ allow: ["dokploy", "memory"] });
+    expect(toolAllowed(allow, "mcp__dokploy_application_one")).toBe(true);
+    // A server whose name has an underscore still matches as a whole.
+    expect(toolAllowed(scope({ allow: ["my_server"] }), "mcp__my_server_some_tool")).toBe(true);
+    expect(toolAllowed(allow, "mcp__other_thing")).toBe(false);
+    // The full wire name and a prefix wildcard keep working too.
+    expect(toolAllowed(scope({ allow: ["mcp__dokploy_application_one"] }), "mcp__dokploy_application_one")).toBe(true);
+    expect(toolAllowed(scope({ allow: ["dokploy_*"] }), "mcp__dokploy_application_one")).toBe(true);
+    // A short form that names no offered tool is still reported as unmatched.
+    expect(unmatchedAllowEntries(scope({ allow: ["dokpoy"] }), ["mcp__dokploy_application_one"])).toEqual(["dokpoy"]);
+  });
+
   it("reports allow entries that match no offered tool", () => {
     const offered = ["server_memory", "server_skill_read"];
     expect(unmatchedAllowEntries(scope({ allow: ["memory", "skil_*"] }), offered)).toEqual(["skil_*"]);
