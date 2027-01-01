@@ -16,6 +16,7 @@ const HELP = [
   "`!deny <platform-user-id> [guild-id]` — remove from the allowlist",
   "`!allowlist` — show the allowlist",
   "`!conv <key>` — set this chat's conversation key (`!conv reset` clears it)",
+  "`!thread` — answer in a thread off the triggering message (`!thread off` disables)",
 ].join("\n");
 
 export interface AdminResult {
@@ -146,6 +147,18 @@ export function handleAdminCommand(options: {
       }
       store.setConversationKey(message.chatId, key);
       return { handled: true, reply: `Conversation key for this chat is now \`${key}\`.` };
+    }
+
+    case "thread": {
+      if (!owner) return { handled: true, reply: "Only the bot owner can change thread mode." };
+      const enabled = (args[0] ?? "").toLowerCase() !== "off";
+      store.setThreadMode(message.chatId, enabled);
+      return {
+        handled: true,
+        reply: enabled
+          ? "This chat now answers in a thread off the triggering message."
+          : "This chat answers directly again.",
+      };
     }
 
     default:

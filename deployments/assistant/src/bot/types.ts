@@ -70,6 +70,8 @@ export interface BotAdapter {
   react?(chatId: string, messageId: string, emoji: string, remove?: boolean): Promise<boolean>;
   /** Optional "typing…" indicator in a chat; the platform expires it on its own. */
   typing?(chatId: string): Promise<boolean>;
+  /** Optional thread creation off `messageId`; returns the new chat/thread id. */
+  createThread?(chatId: string, name: string, messageId: string): Promise<string | null>;
 }
 
 /** Status reactions the bot shows on a message it has read. */

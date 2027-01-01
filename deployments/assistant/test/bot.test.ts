@@ -45,6 +45,16 @@ async function tempConfig(overrides: Partial<BotConfig> = {}): Promise<BotConfig
   };
 }
 
+/** Adds a createThread fake so thread-mode tests can assert the destination chat. */
+function withThreads(fake: FakeAdapter): FakeAdapter & { threads: { chatId: string; name: string; messageId: string }[] } {
+  const threads: { chatId: string; name: string; messageId: string }[] = [];
+  fake.adapter.createThread = async (chatId, name, messageId) => {
+    threads.push({ chatId, name, messageId });
+    return `thread-${threads.length}`;
+  };
+  return { ...fake, threads };
+}
+
 function message(overrides: Partial<BotMessage> = {}): BotMessage {
   return {
     id: "m1",
@@ -1232,6 +1242,73 @@ describe("discord rate limits", () => {
     await expect(adapter.send("c1", { text: "hi" })).rejects.toThrow("429");
     // Initial call + 3 retries.
     expect(calls).toBe(4);
+  });
+});
+
+describe("thread mode", () => {
+  it("answers in a new thread off the triggering message", async () => {
+    const cfg = await tempConfig();
+    const store = new BotStateStore(cfg.stateFile);
+    store.setThreadMode("c1", true);
+    stubAgent([{ id: "resp_1", output: decide("reply", { text: "in a thread" }) }]);
+    const fake = fakeAdapter();
+    const threaded = withThreads(fake);
+    const runtime = createBotRuntime(cfg, threaded.adapter);
+    await runtime.start();
+    fake.inject(message({ id: "m1" }));
+    await fake.waitForSends(1);
+
+    expect(threaded.threads).toEqual([{ chatId: "c1", name: "bot: hello", messageId: "m1" }]);
+    expect(fake.sent[0]?.chatId).toBe("thread-1");
+    await runtime.stop();
+  });
+
+  it("answers in the channel when thread mode is off", async () => {
+    const cfg = await tempConfig();
+    stubAgent([{ id: "resp_1", output: decide("reply", { text: "plain" }) }]);
+    const fake = fakeAdapter();
+    const threaded = withThreads(fake);
+    const runtime = createBotRuntime(cfg, threaded.adapter);
+    await runtime.start();
+    fake.inject(message({ id: "m1" }));
+    await fake.waitForSends(1);
+
+    expect(threaded.threads).toHaveLength(0);
+    expect(fake.sent[0]?.chatId).toBe("c1");
+    await runtime.stop();
+  });
+
+  it("keeps steering keyed on the origin channel while answering in the thread", async () => {
+    const cfg = await tempConfig();
+    new BotStateStore(cfg.stateFile).setThreadMode("c1", true);
+    stubAgent([
+      { id: "resp_1", output: decide("reply", { text: "one" }) },
+      { id: "resp_2", output: decide("reply", { text: "two" }) },
+    ]);
+    const fake = fakeAdapter();
+    const threaded = withThreads(fake);
+    const runtime = createBotRuntime(cfg, threaded.adapter);
+    await runtime.start();
+    fake.inject(message({ id: "m1" }));
+    await fake.waitForSends(1);
+    fake.inject(message({ id: "m2", text: "second" }));
+    await fake.waitForSends(2);
+
+    // Both replies land in threads, one thread per turn.
+    expect(fake.sent.map((entry) => entry.chatId)).toEqual(["thread-1", "thread-2"]);
+    await runtime.stop();
+  });
+
+  it("toggle command is owner only", async () => {
+    const cfg = { ownerId: "owner1", commandPrefix: "!" };
+    const store = new BotStateStore(await tempStateFile());
+    const denied = handleAdminCommand({ message: message({ authorId: "u1", text: "!thread" }), config: cfg, store });
+    expect(denied.reply).toContain("Only the bot owner");
+    const ok = handleAdminCommand({ message: message({ authorId: "owner1", text: "!thread" }), config: cfg, store });
+    expect(ok.reply).toContain("answers in a thread");
+    expect(store.chat("c1").thread).toBe(true);
+    handleAdminCommand({ message: message({ authorId: "owner1", text: "!thread off" }), config: cfg, store });
+    expect(store.chat("c1").thread).toBeUndefined();
   });
 });
 

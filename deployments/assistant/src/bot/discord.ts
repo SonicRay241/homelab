@@ -393,6 +393,18 @@ export function createDiscordAdapter(token: string): BotAdapter {
         return false;
       }
     },
+    async createThread(chatId: string, name: string, messageId: string): Promise<string | null> {
+      try {
+        // A public thread started from the triggering message, archived after a day idle.
+        const result = await api(
+          `/channels/${encodeURIComponent(chatId)}/messages/${encodeURIComponent(messageId)}/threads`,
+          { method: "POST", body: JSON.stringify({ name: name.slice(0, 100), auto_archive_duration: 1_440 }) },
+        );
+        return isRecord(result) && typeof result.id === "string" ? result.id : null;
+      } catch {
+        return null;
+      }
+    },
     async typing(chatId: string): Promise<boolean> {
       try {
         const response = await request(`/channels/${encodeURIComponent(chatId)}/typing`, { method: "POST" });

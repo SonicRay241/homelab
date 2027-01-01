@@ -11,6 +11,8 @@ export interface Allowlist {
 export interface ChatState {
   /** Conversation key this chat's turns belong to; defaults to the chat id. */
   conversationKey: string;
+  /** When true, a turn in this chat starts a thread off the triggering message and answers there. */
+  thread?: boolean;
 }
 
 export interface BotStateData {
@@ -56,6 +58,7 @@ function normalize(raw: unknown): BotStateData {
       const chat = value as Record<string, unknown>;
       state.chats[chatId] = {
         conversationKey: typeof chat.conversationKey === "string" && chat.conversationKey ? chat.conversationKey : chatId,
+        ...(chat.thread === true ? { thread: true } : {}),
       };
       // Legacy shape stored the chain on the chat itself.
       if (typeof chat.lastResponseId === "string" && chat.lastResponseId) {
@@ -172,6 +175,16 @@ export class BotStateStore {
 
   chat(chatId: string): ChatState {
     return this.state.chats[chatId] ?? { conversationKey: chatId };
+  }
+
+  /** Turns thread replies on/off for a chat, keeping its conversation key. */
+  setThreadMode(chatId: string, enabled: boolean): void {
+    const current = this.chat(chatId);
+    this.state.chats[chatId] = {
+      conversationKey: current.conversationKey,
+      ...(enabled ? { thread: true } : {}),
+    };
+    this.save();
   }
 
   /**

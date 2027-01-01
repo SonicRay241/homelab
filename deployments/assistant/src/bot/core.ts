@@ -376,7 +376,17 @@ export function createBotRuntime(config: BotConfig, adapter: BotAdapter, options
 
   /** Runs one queued message as a bot turn against the main API. */
   const runTurn = async (message: BotMessage, merged: BotMessage[] = []): Promise<void> => {
+    // chatId stays the origin channel: steering, queueing and reactions are keyed
+    // on it. In thread mode the answer itself goes to a fresh thread off the
+    // trigger, so the conversation stays out of the main channel.
     const chatId = message.chatId;
+    let answerChatId = chatId;
+    if (store.chat(chatId).thread && adapter.createThread) {
+      const threadId = await adapter
+        .createThread(chatId, `bot: ${message.text}`.slice(0, 100) || "bot thread", message.id)
+        .catch(() => null);
+      if (threadId) answerChatId = threadId;
+    }
     const chatState = store.chat(chatId);
     // Unmapped whitelisted users run as a temp chat: no persisted chain.
     const linkedUser = store.linkedUser(message.authorId);
@@ -546,7 +556,7 @@ export function createBotRuntime(config: BotConfig, adapter: BotAdapter, options
           finished = true;
           break;
         }
-        const result = await runToolCalls(calls, turn, chatId, message.id);
+        const result = await runToolCalls(calls, turn, answerChatId, message.id);
         replied = replied || result.replied;
         finished = result.finished;
         if (finished) break;
@@ -557,8 +567,8 @@ export function createBotRuntime(config: BotConfig, adapter: BotAdapter, options
       }
       // A plain text answer with no explicit decision still answers the original text.
       if (!replied && lastText.trim()) {
-        await send(chatId, { text: lastText, replyTo: message.id }).catch((error: unknown) => {
-          console.error(`[bot:${config.mode}] reply delivery failed for chat ${chatId}: ${String(error)}`);
+        await send(answerChatId, { text: lastText, replyTo: message.id }).catch((error: unknown) => {
+          console.error(`[bot:${config.mode}] reply delivery failed for chat ${answerChatId}: ${String(error)}`);
           return null;
         });
       }
