@@ -11,6 +11,8 @@ import type { BotAdapter, BotConfig, BotMessage, BotSend } from "./types.ts";
 const MAX_REPLY_CHARS = 2_000;
 const MAX_PROGRESS_CHARS = 280;
 const MAX_ROUNDS = 16;
+/** Discord's typing indicator expires after ~10s, so it is renewed just under that. */
+const TYPING_RENEW_MS = 8_000;
 
 /**
  * True when a message should be handled by this bot at all: a one-to-one DM is
@@ -27,6 +29,7 @@ Only your text replies and \`bot_\` tool calls are visible to the chat: tool cal
 Decide with \`bot_decide\` what to do with the triggering message:
 - reply: answer the original text now, with \`text\`;
 - continue: keep working on the task first (the turn continues), optionally leave a short \`note\` shown as a progress update;
+- wrapup: you have everything you need and are writing the final answer now; the chat shows a typing indicator until it lands;
 - ignore: do nothing.
 Use \`bot_history\` with chat_id ${chatId} when you need older messages from this chat for context, and \`bot_send\` only to post somewhere else.
 This chat's conversation key is ${conversationKey}; turns in it are grouped by that key.
@@ -111,6 +114,8 @@ interface ActiveTurn {
   /** Same-chat messages received while this turn is running. */
   steering: BotMessage[];
   aborted: boolean;
+  /** Typing indicator timer, started once the agent signals it is wrapping up. */
+  typing?: Timer;
 }
 
 /** Per-channel hybrid context: a time window as the main conversation plus recent lines. */
@@ -211,6 +216,21 @@ export function createBotRuntime(config: BotConfig, adapter: BotAdapter, options
     workspaceRoot: (chatId) => activeWorkspaces.get(chatId) ?? config.workspaceRoot,
   });
 
+  /**
+   * Starts renewing the chat's typing indicator until the turn ends. Called only
+   * once the agent signals wrap-up, so the indicator means "answer incoming"
+   * instead of "still chewing".
+   */
+  const startTyping = (turn: ActiveTurn, chatId: string): void => {
+    if (turn.typing || !adapter.typing) return;
+    const ping = (): void => {
+      void adapter.typing!(chatId).catch(() => false);
+    };
+    ping();
+    turn.typing = setInterval(ping, TYPING_RENEW_MS);
+    turn.typing.unref?.();
+  };
+
   const postProgress = async (turn: ActiveTurn, chatId: string, note: string): Promise<void> => {
     const text = clipText(note, MAX_PROGRESS_CHARS);
     if (turn.progressId && adapter.edit) {
@@ -248,6 +268,10 @@ export function createBotRuntime(config: BotConfig, adapter: BotAdapter, options
         } else if (action === "continue") {
           const note = typeof call.args.note === "string" ? call.args.note.trim() : "";
           if (note) await postProgress(turn, chatId, note).catch(() => undefined);
+        } else if (action === "wrapup") {
+          const note = typeof call.args.note === "string" ? call.args.note.trim() : "";
+          if (note) await postProgress(turn, chatId, note).catch(() => undefined);
+          startTyping(turn, chatId);
         } else if (action === "ignore") {
           finished = true;
         }
@@ -478,6 +502,7 @@ export function createBotRuntime(config: BotConfig, adapter: BotAdapter, options
         console.error(`[bot:${config.mode}] turn failed for chat ${chatId}: ${String(error)}`);
       }
     } finally {
+      clearInterval(turn.typing);
       if (reacting) {
         await react(REACTION_READ, true);
         if (failed && !turn.aborted) await react(REACTION_FAILED);

@@ -61,6 +61,7 @@ interface FakeAdapter {
   sent: { chatId: string; message: BotSend }[];
   edits: { chatId: string; id: string; text: string }[];
   reactions: { chatId: string; id: string; emoji: string; remove: boolean }[];
+  typings: string[];
   inject: (message: BotMessage) => void;
   waitForSends: (count: number) => Promise<void>;
 }
@@ -70,6 +71,7 @@ function fakeAdapter(history: BotMessage[] = [], lookup: BotMessage[] = []): Fak
   const sent: { chatId: string; message: BotSend }[] = [];
   const edits: { chatId: string; id: string; text: string }[] = [];
   const reactions: { chatId: string; id: string; emoji: string; remove: boolean }[] = [];
+  const typings: string[] = [];
   let onMessage: ((message: BotMessage) => void) | null = null;
   const sendWaiters: { count: number; resolve: () => void }[] = [];
   const adapter: BotAdapter = {
@@ -101,6 +103,10 @@ function fakeAdapter(history: BotMessage[] = [], lookup: BotMessage[] = []): Fak
       reactions.push({ chatId, id, emoji, remove });
       return true;
     },
+    async typing(chatId) {
+      typings.push(chatId);
+      return true;
+    },
   };
   const waitForSends = (count: number): Promise<void> => {
     if (sent.length >= count) return Promise.resolve();
@@ -108,7 +114,7 @@ function fakeAdapter(history: BotMessage[] = [], lookup: BotMessage[] = []): Fak
     sendWaiters.push({ count, resolve });
     return promise;
   };
-  return { adapter, sent, edits, reactions, inject: (msg) => onMessage?.(msg), waitForSends };
+  return { adapter, sent, edits, reactions, typings, inject: (msg) => onMessage?.(msg), waitForSends };
 }
 
 interface ScriptedResponse {
@@ -505,6 +511,57 @@ describe("status reactions", () => {
     await waitFor(() => fake.sent.length === 1);
     expect(fake.sent).toHaveLength(1);
     expect(fake.reactions).toHaveLength(0);
+    await runtime.stop();
+  });
+});
+
+describe("typing indicator", () => {
+  it("stays quiet until wrapup, then pings the chat and stops with the turn", async () => {
+    const cfg = await tempConfig();
+    stubAgent([
+      { id: "resp_1", output: decide("continue", { note: "digging" }) },
+      { id: "resp_2", output: decide("wrapup") },
+      { id: "resp_3", output: decide("reply", { text: "here it is" }) },
+    ]);
+    const fake = fakeAdapter();
+    const runtime = createBotRuntime(cfg, fake.adapter);
+    await runtime.start();
+    fake.inject(message({ id: "m1" }));
+    await fake.waitForSends(2);
+
+    expect(fake.sent.map((entry) => entry.message.text)).toEqual(["digging", "here it is"]);
+    // One ping for the wrap-up round, none while merely working.
+    expect(fake.typings).toEqual(["c1"]);
+    await runtime.stop();
+  });
+
+  it("never pings when the agent just answers", async () => {
+    const cfg = await tempConfig();
+    stubAgent([{ id: "resp_1", output: decide("reply", { text: "straight answer" }) }]);
+    const fake = fakeAdapter();
+    const runtime = createBotRuntime(cfg, fake.adapter);
+    await runtime.start();
+    fake.inject(message({ id: "m1" }));
+    await fake.waitForSends(1);
+
+    expect(fake.typings).toHaveLength(0);
+    await runtime.stop();
+  });
+
+  it("survives an adapter without typing support", async () => {
+    const cfg = await tempConfig();
+    stubAgent([
+      { id: "resp_1", output: decide("wrapup") },
+      { id: "resp_2", output: decide("reply", { text: "still works" }) },
+    ]);
+    const fake = fakeAdapter();
+    const adapter = { ...fake.adapter, typing: undefined };
+    const runtime = createBotRuntime(cfg, adapter as BotAdapter);
+    await runtime.start();
+    fake.inject(message({ id: "m1" }));
+    await fake.waitForSends(1);
+
+    expect(fake.sent[0]?.message.text).toBe("still works");
     await runtime.stop();
   });
 });

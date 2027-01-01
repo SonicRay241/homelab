@@ -393,6 +393,14 @@ export function createDiscordAdapter(token: string): BotAdapter {
         return false;
       }
     },
+    async typing(chatId: string): Promise<boolean> {
+      try {
+        const response = await request(`/channels/${encodeURIComponent(chatId)}/typing`, { method: "POST" });
+        return response.ok;
+      } catch {
+        return false;
+      }
+    },
     async edit(chatId: string, messageId: string, text: string): Promise<boolean> {
       try {
         await api(`/channels/${encodeURIComponent(chatId)}/messages/${encodeURIComponent(messageId)}`, {

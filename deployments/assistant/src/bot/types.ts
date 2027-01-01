@@ -68,6 +68,8 @@ export interface BotAdapter {
   edit?(chatId: string, messageId: string, text: string): Promise<boolean>;
   /** Optional reaction on a message: add `emoji` (unicode) or remove it when `remove` is true. */
   react?(chatId: string, messageId: string, emoji: string, remove?: boolean): Promise<boolean>;
+  /** Optional "typing…" indicator in a chat; the platform expires it on its own. */
+  typing?(chatId: string): Promise<boolean>;
 }
 
 /** Status reactions the bot shows on a message it has read. */
@@ -78,6 +80,7 @@ export const REACTION_FAILED = "❌";
 export type BotDecision =
   | { action: "reply"; text: string }
   | { action: "continue"; note?: string }
+  | { action: "wrapup"; note?: string }
   | { action: "ignore" };
 
 export interface BotConfig {

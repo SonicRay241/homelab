@@ -86,11 +86,14 @@ const BotEditParams = Type.Object({
 });
 
 const BotDecisionParams = Type.Object({
-  action: StringEnum(["reply", "continue", "ignore"] as const, {
-    description: "reply: send `text`; continue: keep working, optionally leave a short `note`; ignore: do nothing",
+  action: StringEnum(["reply", "continue", "wrapup", "ignore"] as const, {
+    description:
+      "reply: send `text`; continue: keep working, optionally leave a short `note`; " +
+      "wrapup: you are about to send the final answer, so the chat shows a typing indicator until it lands, " +
+      "optionally with a short `note`; ignore: do nothing",
   }),
   text: Type.Optional(Type.String({ description: "Reply text when action=reply" })),
-  note: Type.Optional(Type.String({ description: "Short progress note when action=continue" })),
+  note: Type.Optional(Type.String({ description: "Short progress note when action=continue or wrapup" })),
 });
 
 type BotHistoryParams = Static<typeof BotHistoryParams>;
@@ -173,7 +176,7 @@ export function botTools(options: {
     description:
       "Decide what the bot does with the message that triggered this turn. " +
       "reply: answer the original text; continue: keep working on the task first and optionally post a short progress note; " +
-      "ignore: do nothing.",
+      "wrapup: you are finishing now, so the chat shows a typing indicator until the final reply lands; ignore: do nothing.",
     parameters: BotDecisionParams,
     execute: async () => result({ success: true }),
   };
