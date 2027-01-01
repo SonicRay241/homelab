@@ -29,13 +29,18 @@ export interface ToolScope {
   mcpDeny: string[];
 }
 
-export const DEFAULT_TOOL_SCOPE: ToolScope = { shell: "high", allow: [], deny: [], mcpDeny: [] };
+/** `low` by default: a new agent gets scripting/HTTP tools but not ssh, tailscale or package managers. */
+export const DEFAULT_TOOL_SCOPE: ToolScope = { shell: "low", allow: [], deny: [], mcpDeny: [] };
 
 /** Scope block marker; the block is rebuilt per request so the prompt never advertises stale tools. */
 export const TOOL_SCOPE_HEADER = "# Tools available in this conversation";
 
+/**
+ * Whether any tool is actually hidden from the model. A `low` shell keeps `server_bash`
+ * (only its PATH is narrowed and its description says so), so it does not count here.
+ */
 export function isRestricted(scope: ToolScope): boolean {
-  return scope.shell !== "high" || scope.allow.length > 0 || scope.deny.length > 0 || scope.mcpDeny.length > 0;
+  return scope.shell === "off" || scope.allow.length > 0 || scope.deny.length > 0 || scope.mcpDeny.length > 0;
 }
 
 /** Tools are named `server_memory` on the wire; config may write `memory`. A trailing `*` is a prefix. */

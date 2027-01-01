@@ -8,6 +8,7 @@ import {
   DEFAULT_TOOL_SCOPE,
   mcpToolDenied,
   toolAllowed,
+  toolScopeInstructions,
   unmatchedAllowEntries,
   type ToolScope,
 } from "../src/capabilities.ts";
@@ -58,6 +59,26 @@ describe("shell tier", () => {
     const workspace = join(tmpdir(), "assistant-shell-off");
     expect(createWorkspaceTools(workspace, "off").map((tool) => tool.name)).toEqual(["read", "write", "edit"]);
     expect(createWorkspaceTools(workspace, "high").map((tool) => tool.name)).toContain("bash");
+  });
+
+  it("defaults to low and keeps host tooling off the low PATH", async () => {
+    expect(DEFAULT_TOOL_SCOPE.shell).toBe("low");
+    // shell: low keeps the shell, so it is not a restricted toolset.
+    expect(toolScopeInstructions(["server_bash"], DEFAULT_TOOL_SCOPE)).toBeNull();
+
+    const workspace = await tempDir("assistant-shell-low-");
+    const bash = createWorkspaceTools(workspace).find((tool) => tool.name === "bash");
+    if (!bash) throw new Error("expected bash in the default toolset");
+    const run = async (command: string) =>
+      JSON.parse(
+        (
+          await bash.execute("1", { command })
+        ).content.flatMap((part) => (part.type === "text" && part.text ? [part.text] : [])).join(""),
+      ) as { exit_code: number; stdout: string };
+    const python = await run("command -v python3");
+    expect(python.exit_code).toBe(0);
+    expect((await run("command -v ssh")).exit_code).not.toBe(0);
+    expect((await run("command -v tailscale")).exit_code).not.toBe(0);
   });
 });
 

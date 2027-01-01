@@ -47,8 +47,8 @@ const CONFIG_EXAMPLE = `# Optional per-agent overrides. Everything unset comes f
 #   - low
 #   - medium
 #   - high
-# Shell tier: off removes server_bash, low limits PATH to scripting/HTTP tools, high is full.
-# shell: high
+# Shell tier: off removes server_bash, low limits PATH to scripting/HTTP tools (default), high is full.
+# shell: low
 # Tool allow/deny lists (empty allow = everything not denied; trailing * is a prefix).
 # tools:
 #   allow:

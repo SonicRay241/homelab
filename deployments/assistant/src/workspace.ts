@@ -8,7 +8,7 @@ import type { AssistantConfig } from "./config.ts";
 import { LOW_SHELL_BINARIES, type ShellTier } from "./capabilities.ts";
 
 /** Builds a directory of symlinks holding only the low-tier binaries that exist on this host. */
-function lowShellPath(): string {
+function buildLowShellPath(): string {
   const dir = mkdtempSync(join(tmpdir(), "assistant-lowshell-"));
   for (const name of LOW_SHELL_BINARIES) {
     const source = Bun.which(name);
@@ -20,6 +20,13 @@ function lowShellPath(): string {
     }
   }
   return dir;
+}
+
+/** The host's binaries do not change while we run, so build this once, not per request. */
+let lowShellPathCache: string | undefined;
+function lowShellPath(): string {
+  lowShellPathCache ??= buildLowShellPath();
+  return lowShellPathCache;
 }
 
 const MAX_READ_BYTES = 5 * 1024 * 1024;
@@ -216,7 +223,7 @@ function bashTool(root: string, tier: ShellTier): AgentTool<typeof BashParams> {
   };
 }
 
-export function createWorkspaceTools(root: string, shellTier: ShellTier = "high"): AgentTool[] {
+export function createWorkspaceTools(root: string, shellTier: ShellTier = "low"): AgentTool[] {
   const files = [readTool(root), writeTool(root), editTool(root)];
   return shellTier === "off" ? files : [...files, bashTool(root, shellTier)];
 }

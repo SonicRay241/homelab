@@ -163,10 +163,10 @@ tools:
 Capability keys are re-read on every request, so tightening or loosening one takes effect
 without a restart (a broken file keeps the last good scope and logs why):
 
-- `shell` picks the shell tier for `server_bash`: `high` (default, full PATH), `low`
-  (PATH limited to scripting and HTTP tools — no `ssh`, `tailscale`, package managers), or
-  `off` (no `server_bash` at all). `low` is a PATH allowlist, not a sandbox: an absolute
-  path can still be executed, so treat it as accident prevention, not isolation.
+- `shell` picks the shell tier for `server_bash`: `low` (default; PATH limited to scripting
+  and HTTP tools — no `ssh`, `tailscale`, package managers), `high` (full PATH), or `off`
+  (no `server_bash` at all). `low` is a PATH allowlist, not a sandbox: an absolute path can
+  still be executed, so treat it as accident prevention, not isolation.
 - `tools.allow` names the only tools the model is offered; empty means everything not denied.
   Names are written without the `server_` prefix (`memory`, `skill_read`); a trailing `*` is
   a prefix wildcard. `tools.deny` always wins. An entry matching nothing is reported as a
