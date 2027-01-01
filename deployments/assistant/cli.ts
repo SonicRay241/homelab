@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, w
 import { join } from "node:path";
 import { loadAgentOverrides, writeAgentOverrides, type AgentOverrides } from "./src/agent-config.ts";
 import { resolveBasedir, resolveAgentsDir } from "./src/basedir.ts";
+import { normalizeShellTier, SHELL_TIERS } from "./src/capabilities.ts";
 import {
   isValidUserId,
   normalizeReasoningEffort,
@@ -46,6 +47,17 @@ const CONFIG_EXAMPLE = `# Optional per-agent overrides. Everything unset comes f
 #   - low
 #   - medium
 #   - high
+# Shell tier: off removes server_bash, low limits PATH to scripting/HTTP tools, high is full.
+# shell: high
+# Tool allow/deny lists (empty allow = everything not denied; trailing * is a prefix).
+# tools:
+#   allow:
+#     - memory
+#     - skill_*
+#   deny:
+#     - bash
+#   mcpDeny:
+#     - dokploy
 `;
 
 const MCP_EXAMPLE = `{
@@ -76,6 +88,7 @@ const SET_KEYS = new Set([
   "agentMcpAllowedUsers",
   "reasoningEffort",
   "allowedReasoningEfforts",
+  "shell",
 ]);
 
 function parseFlags(args: string[]): { positionals: string[]; flags: Map<string, string | true> } {
@@ -141,6 +154,11 @@ function parseValue(key: string, raw: string): string | number | boolean | strin
   if (key === "vision" || key === "autoCompact" || key === "allowUserMcp" || key === "allowAgentMcp") {
     if (raw !== "true" && raw !== "false") throw new Error(`${key} must be true or false`);
     return raw === "true";
+  }
+  if (key === "shell") {
+    const tier = normalizeShellTier(raw);
+    if (!tier) throw new Error(`shell must be one of: ${SHELL_TIERS.join(", ")}`);
+    return tier;
   }
   if (key === "maxTokens") {
     const value = Number(raw);

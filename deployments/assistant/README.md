@@ -149,11 +149,36 @@ allowedReasoningEfforts:
   - low
   - medium
   - high
+shell: low
+tools:
+  allow:
+    - memory
+    - skill_*
+  deny:
+    - bash
+  mcpDeny:
+    - dokploy
 ```
 
+Capability keys are re-read on every request, so tightening or loosening one takes effect
+without a restart (a broken file keeps the last good scope and logs why):
+
+- `shell` picks the shell tier for `server_bash`: `high` (default, full PATH), `low`
+  (PATH limited to scripting and HTTP tools — no `ssh`, `tailscale`, package managers), or
+  `off` (no `server_bash` at all). `low` is a PATH allowlist, not a sandbox: an absolute
+  path can still be executed, so treat it as accident prevention, not isolation.
+- `tools.allow` names the only tools the model is offered; empty means everything not denied.
+  Names are written without the `server_` prefix (`memory`, `skill_read`); a trailing `*` is
+  a prefix wildcard. `tools.deny` always wins. An entry matching nothing is reported as a
+  misconfiguration instead of being ignored.
+- `tools.mcpDeny` lists MCP server names whose tools are hidden.
+- A restricted agent's system prompt carries a `# Tools available in this conversation`
+  block listing exactly the tools it has, and the block is rebuilt each turn so it never
+  advertises a tool that was just turned off.
 - `.env` is still required: `BASE_API_URL`, `API_KEY`, and `MODEL` are the defaults.
 - Missing file or unset keys fall back to `.env`.
-- The file is read once at startup; restart to apply changes.
+- The file is read once at startup for the backend/compatibility keys; restart to apply those.
+  The capability keys (`shell`, `tools`) are re-read on every request.
 - Unknown keys, non-string values, and empty values fail startup instead of being ignored.
 - `maxTokens` is a positive integer and sets the output cap declared on the agent's model (and
   advertised as `max_output_tokens`); default `MAX_TOKENS` (`8192`). A request that sends its own
@@ -332,6 +357,7 @@ BASEDIR/agent/
 | `PORT` / `BIND_HOST` | no | `8787` / `0.0.0.0` | Listen address |
 | `BASEDIR` | no | `.` | Root for agent configs, memory, sessions, workspaces, handoffs |
 | `AGENTS_DIR` | no | `agent` | Agent directory, relative to `BASEDIR` (or absolute) |
+| `AGENTS` | no | – | Comma-separated agent ids to boot; empty boots every discovered agent |
 | `AGENT_ID` | no | `default` | Env-configured default agent id |
 | `AGENT_DIR` | no | `agent/<AGENT_ID>` | Default agent dir, relative to `BASEDIR` (or absolute) |
 | `CONTEXT_WINDOW` / `MAX_TOKENS` | no | `128000` / `8192` | Model metadata |

@@ -212,7 +212,7 @@ async function listTools(client: Client, timeout: number): Promise<McpTool[]> {
   return tools;
 }
 
-function sanitizePart(value: string, fallback: string): string {
+export function sanitizePart(value: string, fallback: string): string {
   const sanitized = value
     .toLowerCase()
     .replace(/[^a-z0-9_]+/g, "_")

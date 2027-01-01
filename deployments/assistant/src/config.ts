@@ -1,4 +1,5 @@
 import { resolveAgentDir, resolveAgentsDir, resolveBasedir } from "./basedir.ts";
+import { DEFAULT_TOOL_SCOPE, type ToolScope } from "./capabilities.ts";
 import { DEFAULT_MEMORY_LIMITS, type MemoryLimits } from "./memory.ts";
 
 export const REASONING_EFFORTS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
@@ -65,6 +66,8 @@ export interface AssistantConfig {
   memoryLimits: MemoryLimits;
   /** Root for agent configs, memory, sessions, workspaces, and handoffs. */
   basedir: string;
+  /** `AGENTS` env allowlist: when non-empty only these agent ids boot. */
+  agentsAllowlist: string[];
   /** Root directory holding one subdirectory per selectable agent. */
   agentsDir: string;
   agentDir: string;
@@ -81,6 +84,8 @@ export interface AssistantConfig {
   allowAgentMcp: boolean;
   /** User ids allowed to manage the agent-wide MCP config; empty allows every user of the agent. */
   agentMcpAllowedUsers: string[];
+  /** Which tools this agent may call. Re-read from `config.yaml` per request. */
+  toolScope: ToolScope;
   infisical: InfisicalConfig;
   otel: OtelConfig | null;
   refreshMs: number;
@@ -298,6 +303,10 @@ export function loadConfig(): AssistantConfig {
   if (!isValidUserId(agentId)) throw new Error(`Invalid AGENT_ID ${JSON.stringify(agentId)}`);
   const basedir = resolveBasedir();
   const agentsDir = resolveAgentsDir(basedir);
+  const agentsAllowlist = (process.env.AGENTS ?? "")
+    .split(",")
+    .map((id) => id.trim())
+    .filter(Boolean);
   const agentDir = resolveAgentDir(basedir, agentsDir, agentId);
 
   return {
@@ -319,6 +328,7 @@ export function loadConfig(): AssistantConfig {
     memoryLimits: { ...DEFAULT_MEMORY_LIMITS },
     basedir,
     agentsDir,
+    agentsAllowlist,
     agentDir,
     agentId,
     allowedUsers: [],
@@ -327,6 +337,7 @@ export function loadConfig(): AssistantConfig {
     userMcpAllowedUsers: [],
     allowAgentMcp: false,
     agentMcpAllowedUsers: [],
+    toolScope: { ...DEFAULT_TOOL_SCOPE },
     otel: loadOtelConfig(),
     reasoningEffort: reasoningEffortEnv(),
     allowedReasoningEfforts: [],
