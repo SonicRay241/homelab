@@ -12,9 +12,13 @@ const MAX_REPLY_CHARS = 2_000;
 const MAX_PROGRESS_CHARS = 280;
 const MAX_ROUNDS = 16;
 
-/** True when a message should be handled by this bot at all. */
+/**
+ * True when a message should be handled by this bot at all: a one-to-one DM is
+ * always addressed, everything else (guild channel, group DM) needs a mention.
+ */
 function addressedToBot(message: BotMessage): boolean {
-  return message.isDm === true || message.mentionsBot === true;
+  if (message.mentionsBot === true) return true;
+  return message.isDm === true && message.isGroupDm !== true;
 }
 
 function botInstructions(mode: string, chatId: string, conversationKey: string): string {
@@ -501,7 +505,7 @@ export function createBotRuntime(config: BotConfig, adapter: BotAdapter, options
       }
     }
 
-    // Only mentions (or DMs) address the bot.
+    // Mentions address the bot anywhere; 1:1 DMs need no mention.
     if (!addressedToBot(message)) return;
 
     // Allowlist: empty allows everyone; otherwise the sender must be listed.

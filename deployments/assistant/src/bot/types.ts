@@ -14,6 +14,8 @@ export interface BotMessage {
   guildId?: string;
   /** Direct one-to-one chat; every message is addressed to the bot. */
   isDm?: boolean;
+  /** Group direct message (several humans, no guild); only mentions address the bot. */
+  isGroupDm?: boolean;
   /** Platform signal that this message addressed the bot (mention, slash command, ...). */
   mentionsBot?: boolean;
   /** Id of the message this one replies to / quotes, when the platform supports replies. */

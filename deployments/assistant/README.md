@@ -692,8 +692,10 @@ suffixed. Give each instance its own `BOT_STATE_FILE` (the compose default alrea
 `/data/bot/discord.json` vs `/data/bot/discord-2.json`) so links, allowlists and conversation
 chains do not collide.
 
-In a guild the bot only answers messages that **mention it**; direct messages are always answered.
-This is what the adapter sets as `mentionsBot`/`isDm` on inbound messages.
+In a guild the bot only answers messages that **mention it**; one-to-one direct messages are always
+answered, and group DMs keep the mention trigger (they are chats with other people in them).
+This is what the adapter sets as `mentionsBot`/`isDm`/`isGroupDm` on inbound messages; the Discord
+adapter tells the two apart by fetching the channel once for guild-less chats.
 
 The bot sends each inbound message to `/v1/responses` with the agent's `bot_*` client tools and
 executes them inline: `bot_history` reads the previous n messages of a chat, `bot_send` posts a

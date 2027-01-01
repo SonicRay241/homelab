@@ -23,7 +23,16 @@ const API = "https://discord.com/api/v10";
 /** GUILDS (1) | GUILD_MESSAGES (1<<9) | DIRECT_MESSAGES (1<<12) | MESSAGE_CONTENT (1<<15) */
 const INTENTS = 1 | (1 << 9) | (1 << 12) | (1 << 15);
 
-function toMessage(payload: unknown, chatId: string, botId: string | null): BotMessage | null {
+/** Discord channel types that carry direct messages without a guild. */
+const CHANNEL_DM = 1;
+const CHANNEL_GROUP_DM = 3;
+
+function toMessage(
+  payload: unknown,
+  chatId: string,
+  botId: string | null,
+  dmChannelType: number | null = null,
+): BotMessage | null {
   if (!isRecord(payload)) return null;
   const content = typeof payload.content === "string" ? payload.content : "";
   const author = isRecord(payload.author) ? payload.author : {};
@@ -52,6 +61,10 @@ function toMessage(payload: unknown, chatId: string, botId: string | null): BotM
       : isRecord(payload.referenced_message) && typeof payload.referenced_message.id === "string"
         ? payload.referenced_message.id
         : undefined;
+  const noGuild = typeof payload.guild_id !== "string";
+  // Without a guild, only a fetched channel type separates a 1:1 DM (always
+  // addressed) from a group DM (mention-triggered); unknown defaults to DM.
+  const isGroupDm = noGuild && dmChannelType === CHANNEL_GROUP_DM;
   return {
     id,
     chatId,
@@ -61,7 +74,8 @@ function toMessage(payload: unknown, chatId: string, botId: string | null): BotM
     timestamp: typeof payload.timestamp === "string" ? Date.parse(payload.timestamp) : Date.now(),
     fromBot: Boolean(author.bot) || (!!botId && author.id === botId),
     guildId: typeof payload.guild_id === "string" ? payload.guild_id : undefined,
-    isDm: typeof payload.guild_id !== "string",
+    isDm: noGuild && !isGroupDm,
+    ...(isGroupDm ? { isGroupDm: true } : {}),
     mentionsBot,
     ...(replyToMessageId ? { replyToMessageId } : {}),
     ...(attachments.length ? { attachments } : {}),
@@ -80,6 +94,21 @@ export function createDiscordAdapter(token: string): BotAdapter {
   let botId: string | null = null;
   let stopped = false;
   let onMessage: ((message: BotMessage) => void) | null = null;
+  /** Cached channel types for guild-less chats, so DMs and group DMs are told apart once. */
+  const dmChannelTypes = new Map<string, number>();
+
+  async function dmChannelType(channelId: string): Promise<number | null> {
+    const cached = dmChannelTypes.get(channelId);
+    if (cached !== undefined) return cached;
+    try {
+      const channel = await api(`/channels/${encodeURIComponent(channelId)}`);
+      const type = isRecord(channel) && typeof channel.type === "number" ? channel.type : null;
+      if (type !== null) dmChannelTypes.set(channelId, type);
+      return type;
+    } catch {
+      return null;
+    }
+  }
 
   async function api(path: string, init: RequestInit = {}): Promise<unknown> {
     const response = await fetch(`${API}${path}`, {
@@ -140,11 +169,16 @@ export function createDiscordAdapter(token: string): BotAdapter {
         botId = isRecord(packet.d.user) && typeof packet.d.user.id === "string" ? packet.d.user.id : null;
         console.log(`[bot:discord] gateway ready as ${botId ?? "unknown"}`);
       } else if (op === 0 && packet.t === "MESSAGE_CREATE" && isRecord(packet.d)) {
-        const channelId = typeof packet.d.channel_id === "string" ? packet.d.channel_id : "";
-        const message = channelId ? toMessage(packet.d, channelId, botId) : null;
-        // Ignore bots and webhooks. The runtime decides what to answer: admin
-        // commands work without a mention, ordinary messages need one (or a DM).
-        if (message && !message.fromBot) {
+        const payload = packet.d;
+        const channelId = typeof payload.channel_id === "string" ? payload.channel_id : "";
+        if (!channelId) return;
+        const noGuild = typeof payload.guild_id !== "string";
+        void (noGuild ? dmChannelType(channelId) : Promise.resolve(null)).then((type) => {
+          const message = toMessage(payload, channelId, botId, type);
+          // Ignore bots and webhooks. The runtime decides what to answer: admin
+          // commands work without a mention, ordinary messages need one (in a
+          // guild or a group DM; a 1:1 DM is always addressed).
+          if (!message || message.fromBot) return;
           if (!message.text) {
             // Empty content means the Message Content intent is not enabled for this bot.
             if (message.mentionsBot || message.isDm) {
@@ -156,7 +190,7 @@ export function createDiscordAdapter(token: string): BotAdapter {
             return;
           }
           onMessage?.(message);
-        }
+        });
       } else if (op === 0 && packet.t === "INVALID_SESSION") {
         console.warn("[bot:discord] gateway invalid session, reconnecting");
         ws?.close();

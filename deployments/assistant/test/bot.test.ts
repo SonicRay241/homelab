@@ -199,6 +199,20 @@ describe("bot runtime", () => {
     await runtime.stop();
   });
 
+  it("answers group DMs only when mentioned", async () => {
+    const cfg = await tempConfig();
+    stubAgent([{ id: "resp_1", output: decide("reply", { text: "gm" }) }]);
+    const fake = fakeAdapter();
+    const runtime = createBotRuntime(cfg, fake.adapter);
+    await runtime.start();
+    fake.inject(message({ id: "g1", chatId: "gdm", isGroupDm: true, mentionsBot: false }));
+    fake.inject(message({ id: "g2", chatId: "gdm", isGroupDm: true, mentionsBot: true, text: "ping" }));
+    await fake.waitForSends(1);
+    expect(fake.sent).toHaveLength(1);
+    expect(fake.sent[0]?.message.replyTo).toBe("g2");
+    await runtime.stop();
+  });
+
   it("keeps working when the agent decides continue, showing only its note", async () => {
     const cfg = await tempConfig();
     stubAgent([
