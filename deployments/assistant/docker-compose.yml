@@ -30,6 +30,9 @@ services:
       - MODEL=deepseek-v4.1-flash:1017-cloud
       - AGENT_ID=${DEFAULT_AGENT_NAME:-default}
       - CONTEXT_WINDOW=1000000
+      # deepseek-v4.1-flash accepts up to 340k output tokens; advertise all of it so
+      # clients do not cap themselves at the old 8192 default.
+      - MAX_TOKENS=${MAX_TOKENS:-340000}
       - REASONING_EFFORT=high
     networks:
       - default

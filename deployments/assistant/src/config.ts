@@ -300,6 +300,11 @@ export function loadConfig(): AssistantConfig {
   const modelIds = Array.from(new Set([modelId, ...aliases]));
 
   const agentId = process.env.AGENT_ID?.trim() || "default";
+  const contextWindow = intEnv("CONTEXT_WINDOW", 128_000);
+  // No MAX_TOKENS: advertise the whole window rather than a guessed 8192. Clients read
+  // `max_output_tokens` from /v1/models and cap generation there, so a low default
+  // silently truncates long answers; the backend still enforces the model's real limit.
+  const maxTokens = Math.min(intEnv("MAX_TOKENS", contextWindow), contextWindow);
   if (!isValidUserId(agentId)) throw new Error(`Invalid AGENT_ID ${JSON.stringify(agentId)}`);
   const basedir = resolveBasedir();
   const agentsDir = resolveAgentsDir(basedir);
@@ -316,8 +321,8 @@ export function loadConfig(): AssistantConfig {
     apiKey: required("API_KEY"),
     modelId,
     modelIds,
-    contextWindow: intEnv("CONTEXT_WINDOW", 128_000),
-    maxTokens: intEnv("MAX_TOKENS", 8_192),
+    contextWindow,
+    maxTokens,
     vision: false,
     maxInputTokens: nonNegativeIntEnv("MAX_INPUT_TOKENS", 0),
     compactionThreshold: ratioEnv("COMPACTION_THRESHOLD", 0.75),

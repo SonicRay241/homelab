@@ -181,7 +181,9 @@ without a restart (a broken file keeps the last good scope and logs why):
   The capability keys (`shell`, `tools`) are re-read on every request.
 - Unknown keys, non-string values, and empty values fail startup instead of being ignored.
 - `maxTokens` is a positive integer and sets the output cap declared on the agent's model (and
-  advertised as `max_output_tokens`); default `MAX_TOKENS` (`8192`). A request that sends its own
+  advertised as `max_output_tokens`); default `MAX_TOKENS`, which defaults to `CONTEXT_WINDOW`
+  and is clamped to it. Clients cap generation at the advertised value, so the default no
+  longer truncates long output at an arbitrary `8192`. A request that sends its own
   output cap still overrides it.
 - `maxInputTokens` is a non-negative integer; `0` disables the input check for that agent.
 - `vision` declares that the agent's model accepts image input (default `false`; no env switch).
@@ -360,7 +362,7 @@ BASEDIR/agent/
 | `AGENTS` | no | – | Comma-separated agent ids to boot; empty boots every discovered agent |
 | `AGENT_ID` | no | `default` | Env-configured default agent id |
 | `AGENT_DIR` | no | `agent/<AGENT_ID>` | Default agent dir, relative to `BASEDIR` (or absolute) |
-| `CONTEXT_WINDOW` / `MAX_TOKENS` | no | `128000` / `8192` | Model metadata |
+| `CONTEXT_WINDOW` / `MAX_TOKENS` | no | `128000` / `CONTEXT_WINDOW` | Model metadata |
 | `MAX_INPUT_TOKENS` | no | `0` | Estimated input-token cap per request; `0` disables it |
 | `COMPACTION_THRESHOLD` | no | `0.75` | Fraction of `CONTEXT_WINDOW` that triggers compaction; `0` disables |
 | `AUTO_COMPACT` | no | `true` | Set to `false` to disable automatic compaction |
