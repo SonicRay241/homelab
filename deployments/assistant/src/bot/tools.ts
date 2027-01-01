@@ -113,7 +113,8 @@ type BotDecisionParams = Static<typeof BotDecisionParams>;
 export function botTools(options: {
   adapter: BotAdapter;
   send: (chatId: string, message: BotSend) => Promise<string | null>;
-  maxHistory: number;
+  /** Read per call so a hot-reloaded knob takes effect without rebuilding the tools. */
+  maxHistory: () => number;
   /** Agent workspace where images from messages are stored for the agent to read; per chat. */
   workspaceRoot: (chatId: string) => string;
 }): AgentTool[] {
@@ -126,7 +127,8 @@ export function botTools(options: {
       "Use it before replying when you need context that is not in the prompt.",
     parameters: BotHistoryParams,
     execute: async (_toolCallId, params) => {
-      const limit = Math.max(1, Math.min(options.maxHistory, Math.floor(params.limit ?? options.maxHistory)));
+      const maxHistory = options.maxHistory();
+      const limit = Math.max(1, Math.min(maxHistory, Math.floor(params.limit ?? maxHistory)));
       const messages = await options.adapter.history(params.chat_id, limit);
       const clipped: Record<string, unknown>[] = [];
       for (const message of messages) {

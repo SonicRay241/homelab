@@ -99,6 +99,10 @@ export interface BotConfig {
   contextHours: number;
   /** Agent workspace for the bot's pi user; images are stored here for look-around. */
   workspaceRoot: string;
+  /** How many messages a chat may queue while a turn runs before the oldest is dropped. */
+  maxQueueDepth?: number;
   /** JSON file holding links, allowlists and per-chat conversation state. */
   stateFile: string;
+  /** Agent directory; `<agentDir>/bot.yaml` is re-read per message for hot knobs. */
+  agentDir: string;
 }

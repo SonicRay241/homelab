@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, it } from "bun:test";
+import { writeFileSync } from "node:fs";
 import { mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { handleAdminCommand } from "../src/bot/admin.ts";
-import { loadBotConfig } from "../src/bot/config.ts";
+import { loadBotConfig, loadBotKnobs } from "../src/bot/config.ts";
 import { createBotRuntime, recentContextNote, shardText, splitContext } from "../src/bot/core.ts";
 import { createDiscordAdapter } from "../src/bot/discord.ts";
 import { BotStateStore } from "../src/bot/store.ts";
@@ -39,6 +40,7 @@ async function tempConfig(overrides: Partial<BotConfig> = {}): Promise<BotConfig
     contextHours: 24,
     workspaceRoot: await tempWorkspace(),
     stateFile: await tempStateFile(),
+    agentDir: await tempWorkspace(),
     ...overrides,
   };
 }
@@ -1233,6 +1235,67 @@ describe("discord rate limits", () => {
   });
 });
 
+describe("hot bot knobs", () => {
+  it("picks up a contextHours change from bot.yaml without a restart", async () => {
+    const cfg = await tempConfig({ historyLimit: 5, contextHours: 24 });
+    writeFileSync(join(cfg.agentDir, "bot.yaml"), "contextHours: 1\n");
+    const stub = stubAgent([{ id: "resp_1", output: decide("reply", { text: "ok" }) }]);
+    // A message 2 hours old: inside the 24h boot window, outside the 1h knob.
+    const fake = fakeAdapter([message({ id: "m0", text: "two-hours-ago", timestamp: Date.now() - 2 * 3_600_000 })]);
+    const runtime = createBotRuntime(cfg, fake.adapter);
+    await runtime.start();
+    fake.inject(message({ id: "m1", text: "what happened?" }));
+    await fake.waitForSends(1);
+
+    const prompt = String((stub.requests[0]?.input as { content: string }[])[0]?.content);
+    expect(prompt).toContain("last 1h");
+    await runtime.stop();
+  });
+
+  it("keeps the boot value when bot.yaml is missing", () => {
+    const boot = { historyLimit: 20, contextHours: 24, commandPrefix: "!" };
+    expect(loadBotKnobs("/nonexistent", boot)).toEqual(boot);
+  });
+});
+
+describe("queue depth", () => {
+  it("drops the oldest queued message past the cap", async () => {
+    const cfg = await tempConfig({ maxQueueDepth: 2 });
+    const requests: Record<string, unknown>[] = [];
+    const { promise: releaseFirst, resolve: release } = Promise.withResolvers<void>();
+    let round = 0;
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+      requests.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+      round++;
+      if (round === 1) {
+        await releaseFirst;
+        return new Response(JSON.stringify({ id: "resp_1", output: decide("reply", { text: "first" }) }), {
+          status: 200,
+        });
+      }
+      return new Response(JSON.stringify({ id: `resp_${round}`, output: decide("reply", { text: "ok" }) }), {
+        status: 200,
+      });
+    }) as typeof fetch;
+
+    const fake = fakeAdapter();
+    const runtime = createBotRuntime(cfg, fake.adapter);
+    await runtime.start();
+    fake.inject(message({ id: "m1", text: "trigger" }));
+    while (requests.length === 0) await Promise.resolve();
+    for (const id of ["q1", "q2", "q3", "q4"]) fake.inject(message({ id, text: `queued ${id}` }));
+    release();
+    await fake.waitForSends(2);
+
+    const prompt = String((requests[1]?.input as { content: string }[])[0]?.content);
+    // Only the newest two survive the cap.
+    expect(prompt).toContain("queued q4");
+    expect(prompt).toContain("queued q3");
+    expect(prompt).not.toContain("queued q1");
+    await runtime.stop();
+  });
+});
+
 describe("loadBotConfig", () => {
   it("reads the env contract", () => {
     expect(
@@ -1256,6 +1319,7 @@ describe("loadBotConfig", () => {
       contextHours: 24,
       workspaceRoot: join(import.meta.dir, "..", "agent", "assistant", "user-" + keyHash("key")),
       stateFile: join(import.meta.dir, "..", "bot", "discord.json"),
+      agentDir: join(import.meta.dir, "..", "agent", "assistant"),
     });
   });
 

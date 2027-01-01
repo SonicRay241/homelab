@@ -2,6 +2,7 @@ import type { AgentTool } from "@mariozechner/pi-agent-core";
 import { BOT_USER_HEADER } from "../auth/users.ts";
 import { isRecord } from "../guards.ts";
 import { handleAdminCommand, isCommand } from "./admin.ts";
+import { loadBotKnobs } from "./config.ts";
 import { storeMessageFiles, storeMessageImages, workspaceForLinkedUser } from "./images.ts";
 import { BotStateStore } from "./store.ts";
 import { botToolDescriptors, botTools, describeChat, executeBotTool } from "./tools.ts";
@@ -13,6 +14,8 @@ const MAX_PROGRESS_CHARS = 280;
 const MAX_ROUNDS = 16;
 /** Remember this many handled message ids per chat for replay suppression. */
 const MAX_HANDLED_IDS_PER_CHAT = 200;
+/** Messages one chat may queue behind an active turn; the oldest are dropped past this. */
+const MAX_QUEUE_DEPTH = 20;
 /** How long a finished turn waits for follow-up messages before merging them into one prompt. */
 const QUEUE_DEBOUNCE_MS = 1_500;
 /** Discord's typing indicator expires after ~10s, so it is renewed just under that. */
@@ -188,6 +191,15 @@ export function createBotRuntime(config: BotConfig, adapter: BotAdapter, options
   const drainTimers = new Map<string, Timer>();
   const store = new BotStateStore(config.stateFile);
   let turnCounter = 0;
+  // Boot values from the env; bot.yaml overrides them per message without a restart.
+  let knobs = {
+    historyLimit: config.historyLimit,
+    contextHours: config.contextHours,
+    commandPrefix: config.commandPrefix,
+  };
+  const refreshKnobs = (): void => {
+    knobs = loadBotKnobs(config.agentDir, knobs);
+  };
   /** Handled message ids per chat, so a gateway replay cannot run one message twice. */
   const handledIds = new Map<string, Set<string>>();
   const seen = (chatId: string, messageId: string): boolean => {
@@ -231,7 +243,7 @@ export function createBotRuntime(config: BotConfig, adapter: BotAdapter, options
   const tools = botTools({
     adapter,
     send,
-    maxHistory: config.historyLimit,
+    maxHistory: () => knobs.historyLimit,
     workspaceRoot: (chatId) => activeWorkspaces.get(chatId) ?? config.workspaceRoot,
   });
 
@@ -372,7 +384,7 @@ export function createBotRuntime(config: BotConfig, adapter: BotAdapter, options
     const history = await adapter.history(chatId, 100).catch(() => [] as BotMessage[]);
     // Exclude the triggering message; it is the user prompt itself.
     const previous = history.filter((entry) => entry.id !== message.id);
-    const context = splitContext(previous, Date.now(), config.contextHours, config.historyLimit);
+    const context = splitContext(previous, Date.now(), knobs.contextHours, knobs.historyLimit);
     const turn: ActiveTurn = { turn: ++turnCounter, progressId: null, steering: [], aborted: false };
     active.set(chatId, turn);
     console.log(
@@ -447,7 +459,7 @@ export function createBotRuntime(config: BotConfig, adapter: BotAdapter, options
             .join("\n")}\n`
         : "") +
       "\n" +
-      `Channel conversation from the last ${hoursLabel(config.contextHours)} (oldest first):\n${describeChat(context.window)}` +
+      `Channel conversation from the last ${hoursLabel(knobs.contextHours)} (oldest first):\n${describeChat(context.window)}` +
       (recentNote ? `\n\n${recentNote}` : "") +
       (recentImageCount ? `\n\n[images] ${recentImageCount} recent message(s) in this channel carry images; fetch them with bot_history to see their file paths.` : "") +
       replyNote +
@@ -566,8 +578,11 @@ export function createBotRuntime(config: BotConfig, adapter: BotAdapter, options
       // Messages that arrived during the turn but were never injected steer the
       // next turn instead of being lost.
       if (turn.steering.length) {
-        // Keep steering that never reached the model ahead of newer queued messages.
-        queue.set(chatId, [...turn.steering, ...(queue.get(chatId) ?? [])]);
+        // Keep steering that never reached the model ahead of newer queued messages,
+        // under the same depth cap so a burst cannot outgrow it either way.
+        const merged = [...turn.steering, ...(queue.get(chatId) ?? [])];
+        const maxDepth = Math.max(1, config.maxQueueDepth ?? MAX_QUEUE_DEPTH);
+        queue.set(chatId, merged.slice(-maxDepth));
       }
       scheduleDrain(chatId);
     }
@@ -577,10 +592,11 @@ export function createBotRuntime(config: BotConfig, adapter: BotAdapter, options
     if (message.fromBot || !message.text.trim()) return;
     // A gateway reconnect can replay messages the runtime already handled.
     if (seen(message.chatId, message.id)) return;
+    refreshKnobs();
 
     // Admin commands work wherever the bot is present, independent of mentions.
-    if (isCommand(message, config.commandPrefix)) {
-      const result = handleAdminCommand({ message, config, store });
+    if (isCommand(message, knobs.commandPrefix)) {
+      const result = handleAdminCommand({ message, config: { ...config, commandPrefix: knobs.commandPrefix }, store });
       if (result.handled) {
         if (result.reply) {
           void send(message.chatId, { text: result.reply, replyTo: message.id }).catch((error: unknown) =>
@@ -605,6 +621,12 @@ export function createBotRuntime(config: BotConfig, adapter: BotAdapter, options
     }
     const list = queue.get(message.chatId) ?? [];
     list.push(message);
+    // A chat that floods the bot while a turn runs must not grow a queue forever.
+    const maxDepth = Math.max(1, config.maxQueueDepth ?? MAX_QUEUE_DEPTH);
+    while (list.length > maxDepth) {
+      const dropped = list.shift();
+      console.warn(`[bot:${config.mode}] queue full in chat ${message.chatId}, dropped message ${dropped?.id ?? "?"}`);
+    }
     queue.set(message.chatId, list);
     // Shift the starting message out so the turn's cleanup does not run it twice.
     if (list.length === 1) void startTurn(list.shift()!);
