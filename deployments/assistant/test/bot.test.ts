@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { handleAdminCommand } from "../src/bot/admin.ts";
 import { loadBotConfig } from "../src/bot/config.ts";
 import { createBotRuntime, recentContextNote, shardText, splitContext } from "../src/bot/core.ts";
+import { createDiscordAdapter } from "../src/bot/discord.ts";
 import { BotStateStore } from "../src/bot/store.ts";
 import { keyHash } from "../src/auth/users.ts";
 import { workspaceForLinkedUser } from "../src/bot/images.ts";
@@ -1022,6 +1023,43 @@ describe("linked identity", () => {
 
     expect(stub.headers[0]?.["x-pi-bot-user"]).toBeUndefined();
     await runtime.stop();
+  });
+});
+
+describe("discord rate limits", () => {
+  it("waits out a 429 and retries the send", async () => {
+    let calls = 0;
+    globalThis.fetch = (async () => {
+      calls++;
+      if (calls === 1) {
+        return new Response(JSON.stringify({ retry_after: 0.01, global: false }), {
+          status: 429,
+          headers: { "content-type": "application/json", "x-ratelimit-reset-after": "0.01" },
+        });
+      }
+      return new Response(JSON.stringify({ id: "discord-1" }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const adapter = createDiscordAdapter("token");
+    const id = await adapter.send("c1", { text: "hi" });
+    expect(id).toBe("discord-1");
+    expect(calls).toBe(2);
+  });
+
+  it("gives up after the retry budget and throws", async () => {
+    let calls = 0;
+    globalThis.fetch = (async () => {
+      calls++;
+      return new Response(JSON.stringify({ retry_after: 0.001 }), {
+        status: 429,
+        headers: { "x-ratelimit-reset-after": "0.001" },
+      });
+    }) as unknown as typeof fetch;
+
+    const adapter = createDiscordAdapter("token");
+    await expect(adapter.send("c1", { text: "hi" })).rejects.toThrow("429");
+    // Initial call + 3 retries.
+    expect(calls).toBe(4);
   });
 });
 

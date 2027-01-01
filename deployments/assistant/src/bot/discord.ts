@@ -22,6 +22,35 @@ async function attachmentBytes(attachment: BotAttachment): Promise<Uint8Array | 
 const API = "https://discord.com/api/v10";
 /** GUILDS (1) | GUILD_MESSAGES (1<<9) | DIRECT_MESSAGES (1<<12) | MESSAGE_CONTENT (1<<15) */
 const INTENTS = 1 | (1 << 9) | (1 << 12) | (1 << 15);
+/** Retries for a rate-limited request before the error surfaces to the caller. */
+const MAX_RATE_LIMIT_RETRIES = 3;
+/** Upper bound on one rate-limit wait so a bogus retry_after cannot stall a turn. */
+const MAX_RATE_LIMIT_WAIT_MS = 10_000;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * How long Discord asked us to wait on a 429. v10 reports seconds in both the
+ * `X-RateLimit-Reset-After` header and the JSON body's `retry_after`.
+ */
+function retryAfterMs(response: Response, body: string): number {
+  let value = Number(response.headers.get("x-ratelimit-reset-after"));
+  if (!Number.isFinite(value) || value <= 0) {
+    value = NaN;
+    try {
+      const parsed = JSON.parse(body) as { retry_after?: unknown };
+      const fromBody = Number(parsed?.retry_after);
+      if (Number.isFinite(fromBody) && fromBody > 0) value = fromBody;
+    } catch {
+      // Non-JSON 429 body: fall through to the default wait.
+    }
+  }
+  // ponytail: a wait longer than a minute is a millisecond payload; seconds otherwise.
+  const ms = Number.isFinite(value) ? (value > 60 ? value : value * 1000) : 1_000;
+  return Math.min(MAX_RATE_LIMIT_WAIT_MS, Math.max(0, ms));
+}
 
 /** Discord channel types that carry direct messages without a guild. */
 const CHANNEL_DM = 1;
@@ -93,6 +122,10 @@ export function createDiscordAdapter(token: string): BotAdapter {
   let seq: number | null = null;
   let botId: string | null = null;
   let stopped = false;
+  /** Gateway session id from READY; present means the next connect can resume instead of identify. */
+  let sessionId: string | null = null;
+  /** False while a heartbeat waits for its op 11 ACK: a second tick without one means a dead socket. */
+  let acked = true;
   let onMessage: ((message: BotMessage) => void) | null = null;
   /** Cached channel types for guild-less chats, so DMs and group DMs are told apart once. */
   const dmChannelTypes = new Map<string, number>();
@@ -110,15 +143,30 @@ export function createDiscordAdapter(token: string): BotAdapter {
     }
   }
 
+  /**
+   * One Discord REST call: adds auth, waits out 429s (honouring retry_after) and
+   * returns the final response. Form bodies keep their own multipart content type.
+   */
+  async function request(path: string, init: RequestInit = {}): Promise<Response> {
+    const multipart = typeof FormData !== "undefined" && init.body instanceof FormData;
+    for (let attempt = 0; ; attempt++) {
+      const response = await fetch(`${API}${path}`, {
+        ...init,
+        headers: {
+          authorization: `Bot ${token}`,
+          ...(multipart ? {} : { "content-type": "application/json" }),
+          ...(init.headers ?? {}),
+        },
+      });
+      if (response.status !== 429 || attempt >= MAX_RATE_LIMIT_RETRIES) return response;
+      const wait = retryAfterMs(response, await response.text().catch(() => ""));
+      console.warn(`[bot:discord] rate limited on ${init.method ?? "GET"} ${path}, retrying in ${wait}ms`);
+      await sleep(wait);
+    }
+  }
+
   async function api(path: string, init: RequestInit = {}): Promise<unknown> {
-    const response = await fetch(`${API}${path}`, {
-      ...init,
-      headers: {
-        authorization: `Bot ${token}`,
-        "content-type": "application/json",
-        ...(init.headers ?? {}),
-      },
-    });
+    const response = await request(path, init);
     if (!response.ok) {
       const body = await response.text().catch(() => "");
       throw new Error(`discord ${init.method ?? "GET"} ${path} -> ${response.status}: ${body.slice(0, 300)}`);
@@ -128,13 +176,20 @@ export function createDiscordAdapter(token: string): BotAdapter {
   }
 
   function heartbeatSend(): void {
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ op: 1, d: seq }));
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    if (!acked) {
+      // The socket stopped answering: no ACK since the last beat, so it is a zombie.
+      console.warn("[bot:discord] gateway heartbeat unacknowledged, reconnecting");
+      ws.close();
+      return;
     }
+    acked = false;
+    ws.send(JSON.stringify({ op: 1, d: seq }));
   }
 
   function connect(url: string): void {
     if (stopped) return;
+    acked = true;
     ws = new WebSocket(`${url}?v=10&encoding=json`);
     ws.addEventListener("message", (event) => {
       let packet: unknown;
@@ -154,20 +209,36 @@ export function createDiscordAdapter(token: string): BotAdapter {
         clearInterval(heartbeat);
         heartbeat = setInterval(heartbeatSend, interval);
         heartbeat.unref?.();
-        ws?.send(
-          JSON.stringify({
-            op: 2,
-            d: { token, intents: INTENTS, properties: { os: "linux", browser: "pi-assistant-bot" } },
-          }),
-        );
+        if (sessionId) {
+          // Resume the existing session so messages sent during the outage are replayed.
+          ws?.send(JSON.stringify({ op: 6, d: { token, session_id: sessionId, seq } }));
+        } else {
+          ws?.send(
+            JSON.stringify({
+              op: 2,
+              d: { token, intents: INTENTS, properties: { os: "linux", browser: "pi-assistant-bot" } },
+            }),
+          );
+        }
       } else if (op === 1) {
         heartbeatSend();
-      } else if (op === 7 || op === 9) {
-        // Reconnect / invalid session.
+      } else if (op === 11) {
+        acked = true;
+      } else if (op === 7) {
+        // Discord asks us to reconnect and resume.
+        ws?.close();
+      } else if (op === 9) {
+        // Invalid session: `d` is whether the session may be resumed at all.
+        if (!isRecord(packet) || packet.d !== true) {
+          sessionId = null;
+          seq = null;
+        }
+        console.warn(`[bot:discord] gateway invalid session resumable=${String(packet.d)}`);
         ws?.close();
       } else if (op === 0 && packet.t === "READY" && isRecord(packet.d)) {
         botId = isRecord(packet.d.user) && typeof packet.d.user.id === "string" ? packet.d.user.id : null;
-        console.log(`[bot:discord] gateway ready as ${botId ?? "unknown"}`);
+        sessionId = typeof packet.d.session_id === "string" ? packet.d.session_id : null;
+        console.log(`[bot:discord] gateway ready as ${botId ?? "unknown"} session=${sessionId ?? "-"}`);
       } else if (op === 0 && packet.t === "MESSAGE_CREATE" && isRecord(packet.d)) {
         const payload = packet.d;
         const channelId = typeof payload.channel_id === "string" ? payload.channel_id : "";
@@ -192,6 +263,9 @@ export function createDiscordAdapter(token: string): BotAdapter {
           onMessage?.(message);
         });
       } else if (op === 0 && packet.t === "INVALID_SESSION") {
+        // Not resumable: the next connection has to identify from scratch.
+        sessionId = null;
+        seq = null;
         console.warn("[bot:discord] gateway invalid session, reconnecting");
         ws?.close();
       }
@@ -203,7 +277,11 @@ export function createDiscordAdapter(token: string): BotAdapter {
       clearInterval(heartbeat);
       heartbeat = undefined;
       console.warn(`[bot:discord] gateway closed code=${event.code} reason=${event.reason || "-"}`);
-      if (!stopped) setTimeout(() => void startGateway(), 3_000);
+      if (stopped) return;
+      // Reconnect straight to the known gateway url: a live session resumes, a
+      // fresh one needs a new /gateway/bot lookup only on the first connect.
+      if (gatewayUrl) setTimeout(() => connect(gatewayUrl!), 3_000);
+      else setTimeout(() => void startGateway(), 3_000);
     });
   }
 
@@ -234,6 +312,8 @@ export function createDiscordAdapter(token: string): BotAdapter {
     },
     async stop() {
       stopped = true;
+      sessionId = null;
+      seq = null;
       clearInterval(heartbeat);
       heartbeat = undefined;
       ws?.close();
@@ -258,9 +338,8 @@ export function createDiscordAdapter(token: string): BotAdapter {
           (payload.attachments as Record<string, unknown>[]).push({ id: index, filename: attachment.filename });
         }
         form.append("payload_json", JSON.stringify(payload));
-        const response = await fetch(`${API}/channels/${encodeURIComponent(chatId)}/messages`, {
+        const response = await request(`/channels/${encodeURIComponent(chatId)}/messages`, {
           method: "POST",
-          headers: { authorization: `Bot ${token}` },
           body: form,
         });
         if (!response.ok) {
