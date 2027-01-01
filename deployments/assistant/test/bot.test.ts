@@ -430,11 +430,11 @@ describe("bot runtime", () => {
     const fake = fakeAdapter();
     const runtime = createBotRuntime(cfg, fake.adapter);
     await runtime.start();
-    fake.inject(message({ authorId: "owner1", text: "!allow u9 g7", mentionsBot: false }));
+    fake.inject(message({ id: "m1", authorId: "owner1", text: "!allow u9 g7", mentionsBot: false }));
     await fake.waitForSends(1);
-    fake.inject(message({ authorId: "u1", text: "!allow u9", mentionsBot: false }));
+    fake.inject(message({ id: "m2", authorId: "u1", text: "!allow u9", mentionsBot: false }));
     await fake.waitForSends(2);
-    fake.inject(message({ authorId: "u1", text: "!whoami", mentionsBot: false }));
+    fake.inject(message({ id: "m3", authorId: "u1", text: "!whoami", mentionsBot: false }));
     await fake.waitForSends(3);
 
     expect(stub.requests).toHaveLength(0);
@@ -511,6 +511,26 @@ describe("status reactions", () => {
     await waitFor(() => fake.sent.length === 1);
     expect(fake.sent).toHaveLength(1);
     expect(fake.reactions).toHaveLength(0);
+    await runtime.stop();
+  });
+});
+
+describe("message replay", () => {
+  it("ignores a message id that already ran a turn", async () => {
+    const cfg = await tempConfig();
+    const stub = stubAgent([{ id: "resp_1", output: decide("reply", { text: "once" }) }]);
+    const fake = fakeAdapter();
+    const runtime = createBotRuntime(cfg, fake.adapter);
+    await runtime.start();
+    fake.inject(message({ id: "m1" }));
+    await fake.waitForSends(1);
+    // The same message arriving again after a gateway resume must not re-run.
+    fake.inject(message({ id: "m1" }));
+    fake.inject(message({ id: "m2", text: "new" }));
+    await fake.waitForSends(2);
+
+    expect(stub.requests).toHaveLength(2);
+    expect(fake.sent).toHaveLength(2);
     await runtime.stop();
   });
 });

@@ -11,6 +11,8 @@ import type { BotAdapter, BotConfig, BotMessage, BotSend } from "./types.ts";
 const MAX_REPLY_CHARS = 2_000;
 const MAX_PROGRESS_CHARS = 280;
 const MAX_ROUNDS = 16;
+/** Remember this many handled message ids per chat for replay suppression. */
+const MAX_HANDLED_IDS_PER_CHAT = 200;
 /** Discord's typing indicator expires after ~10s, so it is renewed just under that. */
 const TYPING_RENEW_MS = 8_000;
 
@@ -183,6 +185,20 @@ export function createBotRuntime(config: BotConfig, adapter: BotAdapter, options
   const queue = new Map<string, BotMessage[]>();
   const store = new BotStateStore(config.stateFile);
   let turnCounter = 0;
+  /** Handled message ids per chat, so a gateway replay cannot run one message twice. */
+  const handledIds = new Map<string, Set<string>>();
+  const seen = (chatId: string, messageId: string): boolean => {
+    const ids = handledIds.get(chatId) ?? new Set<string>();
+    handledIds.set(chatId, ids);
+    if (ids.has(messageId)) return true;
+    ids.add(messageId);
+    // Insertion order = arrival order: the oldest id is the first one iterated.
+    if (ids.size > MAX_HANDLED_IDS_PER_CHAT) {
+      const oldest = ids.values().next().value;
+      if (oldest !== undefined) ids.delete(oldest);
+    }
+    return false;
+  };
 
   /**
    * Posts a message, sharding text that exceeds the platform's limit into
@@ -523,6 +539,8 @@ export function createBotRuntime(config: BotConfig, adapter: BotAdapter, options
 
   const onMessage = (message: BotMessage): void => {
     if (message.fromBot || !message.text.trim()) return;
+    // A gateway reconnect can replay messages the runtime already handled.
+    if (seen(message.chatId, message.id)) return;
 
     // Admin commands work wherever the bot is present, independent of mentions.
     if (isCommand(message, config.commandPrefix)) {
