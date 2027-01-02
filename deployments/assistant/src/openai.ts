@@ -11,6 +11,7 @@ import type {
 } from "@mariozechner/pi-ai";
 import { compactionMessage, type CompactionPayload } from "./compaction.ts";
 import { isRecord } from "./guards.ts";
+import { isServerToolName } from "./tools.ts";
 
 export const EMPTY_USAGE: Usage = {
   input: 0,
@@ -176,9 +177,12 @@ export function convertInput(
       compaction = payload;
       continue;
     }
-    if (type === "function_call") {
+    if (type === "function_call" || type === "server_tool_call") {
       const callId = stringField(item.call_id) ?? stringField(item.id) ?? "";
       const name = stringField(item.name) ?? "";
+      // Server tools only round-trip through server_tool_call items; never function_call.
+      if (type === "server_tool_call" && !isServerToolName(name)) continue;
+      if (type === "function_call" && isServerToolName(name)) continue;
       let args: Record<string, unknown> = {};
       const rawArgs = item.arguments;
       if (typeof rawArgs === "string") {
@@ -200,10 +204,11 @@ export function convertInput(
 
     flushCalls();
 
-    if (type === "function_call_output") {
+    if (type === "function_call_output" || type === "server_tool_result") {
       const callId = stringField(item.call_id) ?? "";
       if (!callId) continue;
-      const name = callNames.get(callId) ?? "unknown";
+      const name = callNames.get(callId);
+      if (!name) continue;
       messages.push(toolResult(callId, name, item.output, item.is_error === true));
       continue;
     }
@@ -239,7 +244,8 @@ export function convertInput(
 
     if (role === "tool") {
       const callId = stringField(item.tool_call_id) ?? "";
-      if (callId) messages.push(toolResult(callId, callNames.get(callId) ?? "unknown", item.content));
+      const name = callNames.get(callId);
+      if (callId && name) messages.push(toolResult(callId, name, item.content));
     }
   }
   flushCalls();
@@ -302,11 +308,19 @@ export function messagesToResponseItems(messages: Message[]): Record<string, unk
       continue;
     }
     if (message.role === "toolResult") {
-      items.push({
-        type: "function_call_output",
-        call_id: message.toolCallId,
-        output: message.content.map((part) => (part.type === "text" ? part.text : "[image]")).join("\n"),
-      });
+      const output = message.content.map((part) => (part.type === "text" ? part.text : "[image]")).join("\n");
+      items.push(
+        isServerToolName(message.toolName)
+          ? {
+              id: responseItemId("str"),
+              type: "server_tool_result",
+              status: "completed",
+              call_id: message.toolCallId,
+              output,
+              is_error: message.isError,
+            }
+          : { type: "function_call_output", call_id: message.toolCallId, output },
+      );
       continue;
     }
     const text = message.content.filter((part) => part.type === "text");
@@ -321,9 +335,10 @@ export function messagesToResponseItems(messages: Message[]): Record<string, unk
     }
     for (const part of message.content) {
       if (part.type !== "toolCall") continue;
+      const server = isServerToolName(part.name);
       items.push({
-        id: responseItemId("fc"),
-        type: "function_call",
+        id: responseItemId(server ? "stc" : "fc"),
+        type: server ? "server_tool_call" : "function_call",
         status: "completed",
         call_id: part.id,
         name: part.name,
@@ -367,7 +382,7 @@ export interface RunUsage {
 
 export interface OutputItem {
   id: string;
-  type: "message" | "function_call" | "reasoning" | "compaction";
+  type: "message" | "function_call" | "reasoning" | "compaction" | "server_tool_call" | "server_tool_result";
   status?: "completed";
   role?: "assistant";
   content?: { type: "output_text"; text: string; annotations: unknown[] }[];
@@ -375,6 +390,8 @@ export interface OutputItem {
   call_id?: string;
   name?: string;
   arguments?: string;
+  output?: string;
+  is_error?: boolean;
   encrypted_content?: string;
 }
 
@@ -399,6 +416,25 @@ export function outputFunctionCallItem(
   args: Record<string, unknown>,
 ): OutputItem {
   return { id, type: "function_call", status: "completed", call_id: callId, name, arguments: JSON.stringify(args) };
+}
+
+/** Server-side tool activity: echoed back by clients so full-transcript replay stays lossless. */
+export function outputServerToolCallItem(
+  id: string,
+  callId: string,
+  name: string,
+  args: Record<string, unknown>,
+): OutputItem {
+  return { id, type: "server_tool_call", status: "completed", call_id: callId, name, arguments: JSON.stringify(args) };
+}
+
+export function outputServerToolResultItem(
+  id: string,
+  callId: string,
+  output: string,
+  isError: boolean,
+): OutputItem {
+  return { id, type: "server_tool_result", status: "completed", call_id: callId, output, is_error: isError };
 }
 
 export interface ResponseShapeOptions {

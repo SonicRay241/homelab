@@ -182,6 +182,8 @@ function streamResponse(
         telemetry: requestTelemetry,
         body,
         trace,
+        replay: true,
+        restorePrefix: true,
         sse,
         signal,
       }),
@@ -222,6 +224,7 @@ function streamChatCompletion(
         trace,
         sse,
         replay: true,
+        restorePrefix: true,
         signal,
       }),
   );
@@ -571,7 +574,8 @@ async function handleRequest(request: Request, url: URL, requestTelemetry: Reque
         telemetry: requestTelemetry,
         body,
         trace,
-        replay: chat,
+        replay: true,
+        restorePrefix: true,
         signal: request.signal,
       });
       if (!chat) return json(response);

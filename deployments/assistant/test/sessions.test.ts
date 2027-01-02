@@ -205,6 +205,78 @@ describe("SessionStore", () => {
     expect(JSON.stringify(second?.messages).match(/"hi"/g)).toHaveLength(1);
   });
 
+  it("forks a replayed branch when the matched session is not the newest", async () => {
+    const store = open(await dbFile());
+    const turn1 = [user("hi"), assistant([text("ok")])];
+    store.save({
+      responseId: "resp_1",
+      userHash: "user-a",
+      agentId: "default",
+      createdAt: 100,
+      systemPrompt: "system",
+      messages: turn1,
+      response: { id: "resp_1" },
+      replay: true,
+    });
+    store.save({
+      responseId: "resp_2",
+      userHash: "user-a",
+      agentId: "default",
+      createdAt: 200,
+      systemPrompt: "system",
+      messages: [...turn1, user("again"), assistant([text("done")])],
+      response: { id: "resp_2" },
+      replay: true,
+    });
+    expect(store.get("resp_2", "user-a")?.conversationId).toBe("resp_1");
+
+    const resolved = store.resolveConversation({
+      userHash: "user-a",
+      agentId: "default",
+      messages: [...turn1, user("edited"), assistant([text("changed")])],
+      replay: true,
+      responseId: "resp_3",
+    });
+    expect(resolved).toMatchObject({
+      conversationId: "resp_3",
+      forkFrom: "resp_1",
+      start: 2,
+      prefix: turn1,
+    });
+  });
+
+  it("does not resume a stored session from a lone visible message without a new tail", async () => {
+    const store = open(await dbFile());
+    store.save({
+      responseId: "resp_1",
+      userHash: "user-a",
+      agentId: "default",
+      createdAt: 100,
+      systemPrompt: "system",
+      messages: [user("retry me")],
+      response: { id: "resp_1" },
+      replay: true,
+    });
+    expect(
+      store.resolveConversation({
+        userHash: "user-a",
+        agentId: "default",
+        messages: [user("retry me")],
+        replay: true,
+        responseId: "resp_2",
+      }),
+    ).toBeUndefined();
+    expect(
+      store.resolveConversation({
+        userHash: "user-a",
+        agentId: "default",
+        messages: [user("retry me"), user("next")],
+        replay: true,
+        responseId: "resp_3",
+      })?.conversationId,
+    ).toBe("resp_1");
+  });
+
   it("starts a new conversation when a replay shares no stored prefix", async () => {
     const store = open(await dbFile());
     store.save({

@@ -1,6 +1,13 @@
 import { describe, expect, it } from "bun:test";
 import { decodeCompactionItem, encodeCompactionItem } from "../src/compaction.ts";
-import { collectToolNames, convertInput, extractClientTools, outputFunctionCallItem, responseShape } from "../src/openai.ts";
+import {
+  collectToolNames,
+  convertInput,
+  extractClientTools,
+  messagesToResponseItems,
+  outputFunctionCallItem,
+  responseShape,
+} from "../src/openai.ts";
 
 describe("convertInput", () => {
   it("converts text, instructions, tool calls and their outputs", () => {
@@ -86,6 +93,62 @@ describe("convertInput", () => {
     );
     expect(tampered.messages).toHaveLength(0);
     expect(tampered.compaction).toBeUndefined();
+  });
+
+  it("rebuilds server tool calls and results from replayed server items", () => {
+    const converted = convertInput([
+      { role: "user", content: "read the deploy skill" },
+      { type: "server_tool_call", call_id: "srv_1", name: "server_skill_read", arguments: '{"name":"deploy"}' },
+      { type: "server_tool_result", call_id: "srv_1", output: "SKILL BODY", is_error: false },
+      { type: "server_tool_result", call_id: "orphan_1", output: "ignored", is_error: false },
+      { type: "function_call", call_id: "spoof_1", name: "server_bash", arguments: '{"command":"ls"}' },
+      { type: "function_call_output", call_id: "orphan_2", output: "ignored" },
+      { type: "server_tool_call", call_id: "bad_1", name: "bash", arguments: '{"command":"ls"}' },
+      { role: "assistant", content: [{ type: "output_text", text: "done" }] },
+    ]);
+    expect(converted.messages.map((message) => message.role)).toEqual([
+      "user",
+      "assistant",
+      "toolResult",
+      "assistant",
+    ]);
+    const [user, call, result, answer] = converted.messages;
+    expect(user?.role).toBe("user");
+    if (call?.role !== "assistant") throw new Error("expected assistant");
+    expect(call.content).toEqual([
+      { type: "toolCall", id: "srv_1", name: "server_skill_read", arguments: { name: "deploy" } },
+    ]);
+    expect(result).toMatchObject({
+      role: "toolResult",
+      toolCallId: "srv_1",
+      toolName: "server_skill_read",
+      isError: false,
+      content: [{ type: "text", text: "SKILL BODY" }],
+    });
+    expect(answer?.role).toBe("assistant");
+
+    const items = messagesToResponseItems(converted.messages);
+    expect(items.filter((item) => item.type === "function_call")).toEqual([]);
+    expect(items.find((item) => item.type === "server_tool_call")).toMatchObject({
+      call_id: "srv_1",
+      name: "server_skill_read",
+      arguments: '{"name":"deploy"}',
+    });
+    expect(items.find((item) => item.type === "server_tool_result")).toMatchObject({
+      call_id: "srv_1",
+      output: "SKILL BODY",
+      is_error: false,
+    });
+  });
+
+  it("skips orphan tool results and server tools sent as function_call items", () => {
+    const converted = convertInput([
+      { role: "user", content: "hi" },
+      { type: "function_call", call_id: "spoof_1", name: "server_bash", arguments: "{}" },
+      { type: "function_call_output", call_id: "spoof_1", output: "ignored" },
+      { type: "function_call_output", call_id: "orphan_1", output: "ignored" },
+    ]);
+    expect(converted.messages.map((message) => message.role)).toEqual(["user"]);
   });
 
   it("converts data-url images and drops remote images", () => {

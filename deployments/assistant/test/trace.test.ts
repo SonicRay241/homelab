@@ -152,16 +152,47 @@ describe("trace mode", () => {
     expect(trace).not.toContain("<b>ok</b>");
   });
 
-  it("keeps server traces out of output by default", () => {
+  it("emits server tool items without trace text by default", () => {
     const { response, sse } = run("no");
     expect(response.output_text).toBe("CallingDone");
     expect(response.output_text).not.toContain("server_read");
-    expect(sse).not.toContain("server_read");
+    expect(sse).not.toContain("```text");
+    const output = response.output as { type: string; call_id?: string; name?: string; output?: string; is_error?: boolean }[];
+    expect(output.map((item) => item.type)).toEqual([
+      "message",
+      "server_tool_call",
+      "server_tool_result",
+      "message",
+    ]);
+    expect(output[1]).toMatchObject({ type: "server_tool_call", call_id: "call_1", name: "server_read" });
+    expect(output[2]).toMatchObject({
+      type: "server_tool_result",
+      call_id: "call_1",
+      output: "hello",
+      is_error: false,
+    });
   });
 
-  it("inlines text traces into one assistant message", () => {
+  it("caps server tool result items with a truncation marker", () => {
+    const long = "x".repeat(20_000);
+    const { response } = run("no", long);
+    const result = (response.output as { type: string; output?: string }[]).find(
+      (item) => item.type === "server_tool_result",
+    );
+    expect(result?.output?.length ?? 0).toBeLessThan(long.length);
+    expect(result?.output).toMatch(/…\[truncated \d+ chars\]$/);
+    expect(result?.output?.startsWith("x".repeat(100))).toBe(true);
+  });
+
+  it("appends text traces after the server tool items", () => {
     const { response, sse } = run("text");
-    expect(response.output).toHaveLength(1);
+    const output = response.output as { type: string }[];
+    expect(output.map((item) => item.type)).toEqual([
+      "message",
+      "server_tool_call",
+      "server_tool_result",
+      "message",
+    ]);
     expect(response.output_text).toContain("Calling");
     expect(response.output_text).toContain("```text");
     expect(response.output_text).toContain("server_read");
@@ -176,7 +207,13 @@ describe("trace mode", () => {
     expect(response.output_text).toContain('<details type="tool_calls" done="true"');
     expect(response.output_text).toContain("&lt;b&gt;ok&lt;/b&gt;");
     expect(response.output_text).toContain("</details>");
-    expect(response.output).toHaveLength(1);
+    const output = response.output as { type: string }[];
+    expect(output.map((item) => item.type)).toEqual([
+      "message",
+      "server_tool_call",
+      "server_tool_result",
+      "message",
+    ]);
   });
 
   it("separates sequential OpenWebUI details blocks with a single newline", () => {

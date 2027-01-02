@@ -16,17 +16,23 @@ client ──Bearer sk-...──> assistant :8787
 ## What it does
 
 - `POST /v1/responses` with `stream: true|false`.
-- `POST /v1/chat/completions` with `stream: true|false` for Chat Completions clients; messages are
-  replayed in full on every request, exactly like the OpenAI API (no stored history is merged).
+- `POST /v1/chat/completions` with `stream: true|false` for Chat Completions clients; the client
+  replays the message list on every request, and a matching stored prefix restores hidden
+  server-tool traffic without duplicating visible messages.
 - **Server-side tools**: the pi agent executes tools inline and keeps looping until it answers.
   Server tools are exposed to the model as `server_<name>` (for example `server_memory`); the
-  convention is also stated in the system prompt.
+  convention is also stated in the system prompt. Responses output includes their activity as
+  `server_tool_call` (`call_id`, `name`, `arguments`) and `server_tool_result` (`call_id`,
+  `output`, `is_error`) items; replay clients can echo them back and `convertInput` rebuilds the
+  stored `toolCall`/`toolResult` messages. They are never emitted as `function_call` items. Echoed
+  result output is capped at 16 KiB with a `…[truncated N chars]` marker; the stored transcript
+  keeps the full result.
 - **Client-side tools**: function tools in the request are returned as `function_call` output items
   (`call_id`, `name`, `arguments`) under their original names. The caller executes them and sends
   `function_call_output` items on the next request. A batch containing a client tool stops the
-  server loop immediately; server tool calls in the same batch still execute and stay in the stored
-  transcript, but are not exposed as output items. Client tool names starting with `server_` are
-  rejected with `400` because that prefix is reserved for server tools.
+  server loop immediately; server tool calls in the same batch still execute, stay in the stored
+  transcript, and appear as `server_tool_call`/`server_tool_result` output items. Client tool names
+  starting with `server_` are rejected with `400` because that prefix is reserved for server tools.
 - `previous_response_id` replays the stored pi transcript for the same user key hash and agent.
   Sessions persist in SQLite (`bun:sqlite`, table `session`) and survive restarts.
 - Automatic compaction summarizes older turns when the estimated context crosses a configurable
@@ -448,9 +454,10 @@ curl http://localhost:8787/v1/chat/completions \
   `tools`/`tool_choice`/`parallel_tool_calls`, `temperature`, `top_p`,
   `max_tokens`/`max_completion_tokens`, `reasoning_effort`, `store`, and
   `stream_options.include_usage`. `n` must be `1`.
-- The conversation is **stateless**: the client replays the full message list each turn and the
-  server never merges stored history, so prompts are not duplicated. `store` still controls whether
-  the turn is written to the session database for `server_session_search` and handoffs.
+- The client replays the visible message list each turn and the server never duplicates those
+  messages; when the visible prefix matches a stored conversation, its server-tool traffic is
+  restored into the model context. `store` still controls whether the turn is written to the
+  session database for `server_session_search` and handoffs.
 - Streaming emits one role chunk, text deltas as `delta.content`, model reasoning as
   `delta.reasoning_content` (when the backend returns it), client function calls as
   `delta.tool_calls`, then a finish chunk (`stop`, `tool_calls`, or `length`), an optional usage
@@ -473,9 +480,11 @@ Streaming emits the Responses SSE sequence (`response.created`, `response.in_pro
 
 ### Server-tool traces
 
-Server tools (`server_*`) execute inside the agent loop, so their calls are not part of the
-standard Responses output. Set `x-pi-trace` on `POST /v1/responses` or `POST /v1/chat/completions`
-to include a presentation-only trace in the assistant text (both streaming and non-streaming):
+Server tools (`server_*`, `mcp__*`) execute inside the agent loop. Responses output carries their
+call/result activity as `server_tool_call`/`server_tool_result` items (for lossless replay), while
+Chat Completions output omits them. Set `x-pi-trace` on `POST /v1/responses` or
+`POST /v1/chat/completions` to include a presentation-only trace in the assistant text (both
+streaming and non-streaming):
 
 | Header value | Behavior |
 | --- | --- |
@@ -561,10 +570,12 @@ One SQLite database per agent: `BASEDIR/agent/<agent>/sessions.db` (WAL mode), t
   `checkpoint` flag. `chat_log` stores the messages that turn added, keyed by the `session_id`
   foreign key, with the turn timestamp, a per-turn sequence, and per-message search text.
 - Turns store only their delta. Responses requests append the new messages after their
-  `previous_response_id`; Chat Completions clients replay the whole transcript, so the store matches
-  the longest stored prefix and writes only the new suffix into the same conversation instead of
-  copying the conversation again. Compaction itself does not rewrite raw rows; archival prunes only
-  turns already covered by a summary.
+  `previous_response_id`; clients that replay the whole transcript (Chat Completions and Responses)
+  match the longest stored visible prefix and write only the new suffix into the same conversation
+  instead of copying it again. Replays splice the stored prefix into the model context, restoring
+  server-tool traffic the client did not echo; a match whose session is no longer the newest in the
+  conversation forks a fresh conversation seeded from that prefix. Compaction itself does not rewrite
+  raw rows; archival prunes only turns already covered by a summary.
 - `compaction` holds one row per applied summary: `conversation_id`, `covered_turns`, `keep_turns`,
   the summary text, summarized message count, and token estimates. The newest row for a conversation
   is applied between the system prompt and the verbatim tail.

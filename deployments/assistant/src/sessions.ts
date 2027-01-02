@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import type { ImageContent, Message, TextContent } from "@mariozechner/pi-ai";
 import { messageToText, splitUnits } from "./compaction.ts";
 import type { AssistantConfig } from "./config.ts";
+import { isServerToolName } from "./tools.ts";
 
 const MAX_SEARCH_TEXT = 500_000;
 const CONTEXT_TEXT_LIMIT = 1_000;
@@ -190,7 +191,7 @@ function bestTokenDistance(token: string, words: string[]): number | undefined {
 function fingerprint(message: Message, visibleOnly: boolean): string | undefined {
   if (message.role === "user") return JSON.stringify(["user", message.content]);
   if (message.role === "toolResult") {
-    if (visibleOnly && message.toolName.startsWith("server_")) return undefined;
+    if (visibleOnly && isServerToolName(message.toolName)) return undefined;
     return JSON.stringify([
       "toolResult",
       message.toolCallId,
@@ -201,7 +202,7 @@ function fingerprint(message: Message, visibleOnly: boolean): string | undefined
   }
   const parts = message.content.flatMap((part) => {
     if (part.type === "thinking") return [];
-    if (visibleOnly && part.type === "toolCall" && part.name.startsWith("server_")) return [];
+    if (visibleOnly && part.type === "toolCall" && isServerToolName(part.name)) return [];
     if (part.type === "text") return [JSON.stringify(["text", part.text])];
     return [JSON.stringify(["toolCall", part.id, part.name, part.arguments])];
   });
@@ -451,6 +452,8 @@ export class SessionStore {
     checkpoint?: number;
     forkFrom?: string;
     archivedTurns?: number;
+    /** Stored messages matched by a replay, including server-tool traffic. */
+    prefix?: Message[];
   } | undefined {
     if (options.previousResponseId) {
       const parent = this.get(options.previousResponseId, options.userHash);
@@ -482,7 +485,14 @@ export class SessionStore {
     }[];
     const incomingUnits = splitUnits(options.messages);
     let best:
-      | { conversationId: string; start: number; length: number; archivedTurns: number }
+      | {
+          conversationId: string;
+          start: number;
+          length: number;
+          archivedTurns: number;
+          prefix: Message[];
+          forkFrom?: string;
+        }
       | undefined;
     for (const row of rows) {
       const prior = this.get(row.response_id, options.userHash);
@@ -492,12 +502,24 @@ export class SessionStore {
       const incoming = projections(sliced, true);
       const prefix = projections(prior.messages, true);
       if (!isPrefix(prefix, incoming)) continue;
+      // A lone visible message is too weak a replay match unless the client has a new tail.
+      if (prefix.length < 2 && incoming.length <= prefix.length) continue;
       if (best && prefix.length <= best.length) continue;
+      const newest = this.db
+        .query(
+          `SELECT response_id FROM session
+           WHERE conversation_id = ? AND user_hash = ?
+           ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+        )
+        .get(prior.conversationId, options.userHash) as { response_id: string } | null;
+      const fork = newest !== null && newest.response_id !== prior.responseId;
       best = {
-        conversationId: prior.conversationId,
+        conversationId: fork ? options.responseId || prior.conversationId : prior.conversationId,
+        ...(fork ? { forkFrom: prior.conversationId } : {}),
         start: options.messages.length - sliced.length + indexAfterVisible(sliced, prefix.length),
         length: prefix.length,
         archivedTurns: archived,
+        prefix: prior.messages,
       };
     }
     return best;
@@ -511,7 +533,9 @@ export class SessionStore {
     previousResponseId?: string | null;
     replay?: boolean;
     responseId?: string;
-  }): { conversationId: string; start: number; forkFrom?: string; archivedTurns?: number } | undefined {
+  }):
+    | { conversationId: string; start: number; forkFrom?: string; archivedTurns?: number; prefix?: Message[] }
+    | undefined {
     const resolved = this.resolve({ ...options, responseId: options.responseId ?? "" });
     return resolved
       ? {
@@ -519,6 +543,7 @@ export class SessionStore {
           start: resolved.start,
           ...(resolved.forkFrom ? { forkFrom: resolved.forkFrom } : {}),
           ...(resolved.archivedTurns ? { archivedTurns: resolved.archivedTurns } : {}),
+          ...(resolved.prefix ? { prefix: resolved.prefix } : {}),
         }
       : undefined;
   }

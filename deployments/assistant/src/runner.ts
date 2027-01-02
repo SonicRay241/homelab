@@ -69,6 +69,8 @@ import {
   outputCompactionItem,
   outputFunctionCallItem,
   outputReasoningItem,
+  outputServerToolCallItem,
+  outputServerToolResultItem,
   outputTextItem,
   responseShape,
   type ClientTool,
@@ -76,7 +78,7 @@ import {
   type RunUsage,
   type SseSink,
 } from "./openai.ts";
-import { formatTrace, type TraceMode } from "./trace.ts";
+import { formatTrace, toolResultText, type TraceMode } from "./trace.ts";
 import type { RequestTelemetry } from "./telemetry.ts";
 
 export class RequestError extends Error {
@@ -251,8 +253,10 @@ export interface RunOptions {
   /** MCP connections for the agent; config is re-read per turn, so edits apply next turn. */
   mcpRegistry?: McpRegistry;
   body: Record<string, unknown>;
-  /** Chat clients replay the transcript; store only the new suffix against a stored prefix. */
+  /** Replay clients send the transcript; store only the new suffix against a stored prefix. */
   replay?: boolean;
+  /** Replays: reuse the stored prefix (with server-tool traffic) and append the new tail. */
+  restorePrefix?: boolean;
   /** Presentation-only trace of server tool calls; never sent to the model. */
   trace: TraceMode;
   telemetry?: RequestTelemetry;
@@ -337,6 +341,9 @@ export class ResponseEmitter {
   private messageTail?: "text" | "trace";
   private reasoning?: { id: string; text: string; index: number; item: OutputItem };
   private readonly serverToolArgs = new Map<string, unknown>();
+  private readonly serverCallIds = new Set<string>();
+  /** Trailing text of the last finished message, so a new message separates cleanly. */
+  private trailingText = "";
   private readonly createdAt = Math.floor(Date.now() / 1000);
 
   constructor(
@@ -439,6 +446,7 @@ export class ResponseEmitter {
       });
     }
     this.messageTail = undefined;
+    this.trailingText = message.text;
     const item = outputTextItem(message.id, message.text);
     this.output.push(item);
     const part = item.content?.[0];
@@ -510,6 +518,27 @@ export class ResponseEmitter {
     this.sse?.send("response.output_item.done", { output_index: reasoning.index, item: reasoning.item });
   }
 
+  private emitOutputItem(item: OutputItem): void {
+    const index = this.output.length;
+    this.output.push(item);
+    this.sse?.send("response.output_item.added", {
+      output_index: index,
+      item: { ...item, status: "in_progress" },
+    });
+    this.sse?.send("response.output_item.done", { output_index: index, item });
+  }
+
+  private emitServerToolCall(call: ToolCall): void {
+    const callId = call.id || newId("call");
+    call.id = callId;
+    this.emitOutputItem(outputServerToolCallItem(newId("stc"), callId, call.name, call.arguments));
+    this.serverCallIds.add(callId);
+  }
+
+  private emitServerToolResult(callId: string, output: string, isError: boolean): void {
+    this.emitOutputItem(outputServerToolResultItem(newId("str"), callId, output, isError));
+  }
+
   private emitFunctionCall(call: ToolCall): void {
     const item = outputFunctionCallItem(newId("fc"), call.id || newId("call"), call.name, call.arguments);
     const index = this.output.length;
@@ -534,15 +563,17 @@ export class ResponseEmitter {
   private appendTrace(trace: string): void {
     if (!trace) return;
     const message = this.ensureMessageItem();
-    const prefix = !message.text
-      ? ""
-      : this.messageTail === "trace"
+    const previous = message.text || this.trailingText;
+    const prefix =
+      this.messageTail === "trace"
         ? ""
-        : message.text.endsWith("\n\n")
+        : !previous
           ? ""
-          : message.text.endsWith("\n")
-            ? "\n"
-            : "\n\n";
+          : previous.endsWith("\n\n")
+            ? ""
+            : previous.endsWith("\n")
+              ? "\n"
+              : "\n\n";
     // Blocks end with one newline: sequential traces stack on consecutive lines, and the
     // next text delta adds the blank line separator.
     const delta = `${prefix}${trace}\n`;
@@ -603,15 +634,14 @@ export class ResponseEmitter {
         const hasClientCall = message.content.some(
           (part) => part.type === "toolCall" && this.options.clientToolNames.has(part.name),
         );
-        // Keep the message item open across a server-tool round so the trace and the
-        // model's next text stay in one assistant message. Client calls must be
-        // emitted after the text, so close first when the batch includes one.
-        const traceServerCall = hasServerCall && this.options.trace !== "no";
-        if (!traceServerCall || hasClientCall) this.finishMessage();
+        // Emit server tool calls as their own output items so clients can echo them
+        // back on replay. Tool calls follow the message text, so close the message first.
+        if (hasServerCall || hasClientCall) this.finishMessage();
         for (const part of message.content) {
           if (part.type !== "toolCall") continue;
           if (!part.id) part.id = newId("call");
           if (this.options.clientToolNames.has(part.name)) this.emitFunctionCall(part);
+          else if (isServerToolName(part.name)) this.emitServerToolCall(part);
         }
         if (message.stopReason === "error" || message.stopReason === "aborted") {
           this.failure = {
@@ -631,6 +661,9 @@ export class ResponseEmitter {
         if (!isServerToolName(event.toolName)) return;
         const args = this.serverToolArgs.get(event.toolCallId);
         this.serverToolArgs.delete(event.toolCallId);
+        if (this.serverCallIds.delete(event.toolCallId)) {
+          this.emitServerToolResult(event.toolCallId, boundedServerToolResult(event.result), event.isError);
+        }
         this.appendTrace(
           formatTrace({
             mode: this.options.trace,
@@ -651,6 +684,7 @@ export class ResponseEmitter {
   complete(): Record<string, unknown> {
     this.finishReasoning();
     this.finishMessage();
+    this.serverCallIds.clear();
     const status = this.failure ? "failed" : this.incomplete ? "incomplete" : "completed";
     const response = this.response(status);
     if (this.failure) {
@@ -662,6 +696,46 @@ export class ResponseEmitter {
     }
     return response;
   }
+}
+
+/** Echoed server tool results are capped; the server's own transcript keeps the full copy. */
+const SERVER_TOOL_RESULT_LIMIT = 16 * 1024;
+
+function boundedServerToolResult(result: unknown): string {
+  const text = toolResultText(result);
+  if (text.length <= SERVER_TOOL_RESULT_LIMIT) return text;
+  const chars = Array.from(text);
+  if (chars.length <= SERVER_TOOL_RESULT_LIMIT) return text;
+  const kept = chars.slice(0, SERVER_TOOL_RESULT_LIMIT).join("");
+  return `${kept}…[truncated ${chars.length - SERVER_TOOL_RESULT_LIMIT} chars]`;
+}
+
+/** Stored transcripts omit client tool results; restore them from the client's replay. */
+function withClientToolResults(stored: Message[], incoming: Message[]): Message[] {
+  const pending = new Map<string, Message[]>();
+  for (const message of incoming) {
+    if (message.role !== "toolResult") continue;
+    const list = pending.get(message.toolCallId);
+    if (list) list.push(message);
+    else pending.set(message.toolCallId, [message]);
+  }
+  const present = new Set<string>();
+  for (const message of stored) {
+    if (message.role === "toolResult") present.add(message.toolCallId);
+  }
+  const merged: Message[] = [];
+  for (const message of stored) {
+    merged.push(message);
+    if (message.role !== "assistant") continue;
+    for (const part of message.content) {
+      if (part.type !== "toolCall" || present.has(part.id)) continue;
+      const results = pending.get(part.id);
+      if (!results) continue;
+      merged.push(...results);
+      present.add(part.id);
+    }
+  }
+  return merged;
 }
 
 /**
@@ -704,10 +778,71 @@ export async function runResponse(options: RunOptions): Promise<Record<string, u
   }
 
   const contextMessages = [...history, ...converted.messages];
+  const clientToolNames = new Set(normalized.clientTools.map((tool) => tool.name));
+  const id = newId("resp");
+  const keptIndexes: number[] = [];
+  const storedContext = contextMessages.filter((message, index) => {
+    if (message.role === "toolResult" && clientToolNames.has(message.toolName)) return false;
+    keptIndexes.push(index);
+    return true;
+  });
+  const conversation = sessionStore.resolveConversation({
+    userHash,
+    agentId: config.agentId,
+    messages: storedContext,
+    previousResponseId: normalized.previousResponseId,
+    replay: options.replay === true,
+    responseId: id,
+  });
+  const conversationId = conversation?.conversationId;
+  const storedPrefix =
+    options.restorePrefix && !normalized.previousResponseId ? conversation?.prefix : undefined;
+  let effectiveStored: Message[];
+  let effectiveContext: Message[];
+  let deltaStart: number;
+  if (storedPrefix) {
+    const start = conversation?.start ?? 0;
+    const fullStart = start === 0 ? 0 : (keptIndexes[start - 1] ?? -1) + 1;
+    // Responses replays omit server-tool traffic; reuse the stored prefix (which has it)
+    // and append only the client's new tail.
+    effectiveStored = [...storedPrefix, ...storedContext.slice(start)];
+    effectiveContext = [
+      ...withClientToolResults(storedPrefix, contextMessages.slice(0, fullStart)),
+      ...contextMessages.slice(fullStart),
+    ];
+    deltaStart = conversation?.forkFrom ? 0 : storedPrefix.length;
+  } else {
+    const skipTurns = conversation?.archivedTurns ?? 0;
+    effectiveStored = skipTurns > 0 ? splitUnits(storedContext).slice(skipTurns).flat() : storedContext;
+    effectiveContext = skipTurns > 0 ? splitUnits(contextMessages).slice(skipTurns).flat() : contextMessages;
+    deltaStart = Math.max(0, (conversation?.start ?? 0) - (storedContext.length - effectiveStored.length));
+  }
+  if (conversation?.forkFrom) {
+    // A branch gets its own chat log seeded from the fork point; carry the summary forward.
+    const parentCompaction = sessionStore.latestCompaction(conversation.forkFrom, userHash);
+    if (parentCompaction) {
+      sessionStore.saveCompaction({
+        conversationId: conversation.conversationId,
+        userHash,
+        agentId: config.agentId,
+        createdAt: Date.now(),
+        coveredTurns: parentCompaction.coveredTurns,
+        keepTurns: parentCompaction.keepTurns,
+        summarizedMessages: parentCompaction.summarizedMessages,
+        summary: parentCompaction.summary,
+        beforeTokens: parentCompaction.beforeTokens,
+        afterTokens: parentCompaction.afterTokens,
+      });
+    }
+  }
+  // A replayed compaction item already sits at the head of converted.messages;
+  // its coveredTurns count the original conversation, not the remaining tail.
+  const previousCompaction =
+    converted.compaction || !conversationId ? null : sessionStore.latestCompaction(conversationId, userHash);
   const validAgents = agentIds.filter((id) => id !== config.agentId);
   const scope = { userId, userHash, agent: config.agentId };
   const skills = new SkillStore(skillDirectory(config, userId));
-  const handoffTranscript = messagesToSearchText(contextMessages.slice(-20)).slice(-20_000);
+  const handoffTranscript = messagesToSearchText(effectiveContext.slice(-20)).slice(-20_000);
   const registry = options.mcpRegistry;
   // Hot-read: flipping a flag in config.yaml applies to the next request, no restart.
   const toolScope = loadToolScope(config.agentDir, lastToolScopes.get(config.agentDir) ?? config.toolScope);
@@ -782,50 +917,7 @@ export async function runResponse(options: RunOptions): Promise<Record<string, u
   const systemPrompt = [storedPrompt, instructions ? `# Client instructions\n${instructions}` : ""]
     .filter(Boolean)
     .join("\n\n");
-  const clientToolNames = new Set(normalized.clientTools.map((tool) => tool.name));
   const tools: AgentTool[] = [...serverTools, ...normalized.clientTools.map(clientToolStub)];
-
-  const id = newId("resp");
-  const storedContext = contextMessages.filter(
-    (message) => !(message.role === "toolResult" && clientToolNames.has(message.toolName)),
-  );
-  const conversation = sessionStore.resolveConversation({
-    userHash,
-    agentId: config.agentId,
-    messages: storedContext,
-    previousResponseId: normalized.previousResponseId,
-    replay: options.replay === true,
-    responseId: id,
-  });
-  const conversationId = conversation?.conversationId;
-  const skipTurns = conversation?.archivedTurns ?? 0;
-  const effectiveStored =
-    skipTurns > 0 ? splitUnits(storedContext).slice(skipTurns).flat() : storedContext;
-  const effectiveContext =
-    skipTurns > 0 ? splitUnits(contextMessages).slice(skipTurns).flat() : contextMessages;
-  const deltaStart = Math.max(0, (conversation?.start ?? 0) - (storedContext.length - effectiveStored.length));
-  if (conversation?.forkFrom) {
-    // A branch gets its own chat log seeded from the fork point; carry the summary forward.
-    const parentCompaction = sessionStore.latestCompaction(conversation.forkFrom, userHash);
-    if (parentCompaction) {
-      sessionStore.saveCompaction({
-        conversationId: conversation.conversationId,
-        userHash,
-        agentId: config.agentId,
-        createdAt: Date.now(),
-        coveredTurns: parentCompaction.coveredTurns,
-        keepTurns: parentCompaction.keepTurns,
-        summarizedMessages: parentCompaction.summarizedMessages,
-        summary: parentCompaction.summary,
-        beforeTokens: parentCompaction.beforeTokens,
-        afterTokens: parentCompaction.afterTokens,
-      });
-    }
-  }
-  // A replayed compaction item already sits at the head of converted.messages;
-  // its coveredTurns count the original conversation, not the remaining tail.
-  const previousCompaction =
-    converted.compaction || !conversationId ? null : sessionStore.latestCompaction(conversationId, userHash);
 
   const requestThreshold = requestCompactionThreshold(body);
   const triggered = hasCompactionTrigger(body);
