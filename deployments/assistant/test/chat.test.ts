@@ -18,7 +18,7 @@ import { mcpConfigTools, McpRegistry, userMcpDir } from "../src/mcp.ts";
 import { SessionStore } from "../src/sessions.ts";
 
 const captured: Record<string, unknown>[] = [];
-type BackendMode = "text" | "tool" | "reasoning";
+type BackendMode = "text" | "tool" | "reasoning" | "server-tool";
 let backendMode: BackendMode = "text";
 
 function chunk(value: unknown): string {
@@ -61,6 +61,25 @@ const backend = Bun.serve({
       parts.push(delta({ reasoning_content: "more" }));
       parts.push(delta({ content: "answer" }));
       parts.push(delta({}, "stop", usage));
+    } else if (backendMode === "server-tool") {
+      if (JSON.stringify(request).includes("SKILL BODY MARKER")) {
+        parts.push(delta({ content: "applied" }));
+        parts.push(delta({}, "stop", usage));
+      } else {
+        parts.push(
+          delta({
+            tool_calls: [
+              {
+                index: 0,
+                id: "srv_call",
+                type: "function",
+                function: { name: "server_skill_read", arguments: '{"name":"deploy"}' },
+              },
+            ],
+          }),
+        );
+        parts.push(delta({}, "tool_calls", usage));
+      }
     } else {
       parts.push(delta({ content: "ok" }));
       parts.push(delta({}, "stop", usage));
@@ -770,6 +789,144 @@ describe("raw log retention", () => {
 });
 
 describe("replayed transcripts", () => {
+  it("restores server tool traffic when a Responses client replays the visible transcript", async () => {
+    const { config, sessions, handoffs } = await setup();
+    await mkdir(join(config.agentDir, "users", "alice", "skill"), { recursive: true });
+    await writeFile(
+      join(config.agentDir, "users", "alice", "skill", "deploy.md"),
+      "# Deploy\n\nRun the compose file.\n\nSKILL BODY MARKER\n",
+      "utf8",
+    );
+    backendMode = "server-tool";
+    const options = {
+      config,
+      model,
+      requestedModel: "default",
+      userId: "alice",
+      userHash: "hash",
+      sessionStore: sessions,
+      handoffStore: handoffs,
+      agentIds: ["default"],
+      knownUsers: [],
+      trace: "no" as const,
+      replay: true,
+      restorePrefix: true,
+    };
+
+    const first = await runResponse({
+      ...options,
+      body: { input: [{ type: "message", role: "user", content: "read the deploy skill" }] },
+    });
+    const output = first.output as Record<string, unknown>[];
+    expect(output.find((item) => item.type === "server_tool_call")).toMatchObject({
+      call_id: "srv_call",
+      name: "server_skill_read",
+    });
+    expect(output.find((item) => item.type === "server_tool_result")).toMatchObject({
+      call_id: "srv_call",
+      output: expect.stringContaining("SKILL BODY MARKER"),
+      is_error: false,
+    });
+
+    // A visible-only replay omits server_tool_call/server_tool_result items.
+    const second = await runResponse({
+      ...options,
+      body: {
+        input: [
+          { type: "message", role: "user", content: "read the deploy skill" },
+          { type: "message", role: "assistant", content: [{ type: "output_text", text: "applied" }] },
+          { type: "message", role: "user", content: "now apply it" },
+        ],
+      },
+    });
+    const sent = captured.at(-1)?.messages as Record<string, unknown>[];
+    expect(JSON.stringify(sent)).toContain("server_skill_read");
+    expect(JSON.stringify(sent)).toContain("SKILL BODY MARKER");
+    expect(sessions.get(String(second.id), "hash")?.conversationId).toBe(String(first.id));
+    expect(sessions.get(String(second.id), "hash")?.messages.map((message) => message.role)).toEqual([
+      "user",
+      "assistant",
+      "toolResult",
+      "assistant",
+      "user",
+      "assistant",
+    ]);
+  });
+  it("keeps client tool results when splicing a Responses replay prefix", async () => {
+    const { config, sessions, handoffs } = await setup();
+    const tools = [
+      {
+        type: "function",
+        name: "bash",
+        description: "Run a shell command",
+        parameters: { type: "object", properties: { command: { type: "string" } } },
+      },
+    ];
+    const options = {
+      config,
+      model,
+      requestedModel: "default",
+      userId: "alice",
+      userHash: "hash",
+      sessionStore: sessions,
+      handoffStore: handoffs,
+      agentIds: ["default"],
+      knownUsers: [],
+      trace: "no" as const,
+      replay: true,
+      restorePrefix: true,
+    };
+    backendMode = "tool";
+    const first = await runResponse({
+      ...options,
+      body: { input: [{ type: "message", role: "user", content: "run" }], tools },
+    });
+    const call = (first.output as Record<string, unknown>[]).find((item) => item.type === "function_call");
+    expect(call).toMatchObject({ call_id: "call_new", name: "bash" });
+
+    backendMode = "text";
+    await runResponse({
+      ...options,
+      body: {
+        input: [
+          { type: "message", role: "user", content: "run" },
+          call,
+          { type: "function_call_output", call_id: "call_new", output: "CLEAN" },
+        ],
+        tools,
+      },
+    });
+    await runResponse({
+      ...options,
+      body: {
+        input: [
+          { type: "message", role: "user", content: "run" },
+          call,
+          { type: "function_call_output", call_id: "call_new", output: "CLEAN" },
+          { type: "message", role: "assistant", content: [{ type: "output_text", text: "ok" }] },
+          { type: "message", role: "user", content: "again" },
+        ],
+        tools,
+      },
+    });
+    const sent = captured.at(-1)?.messages as Record<string, unknown>[];
+    const conversation = sent.filter((message) => message.role !== "system");
+    expect(conversation.map((message) => message.role)).toEqual([
+      "user",
+      "assistant",
+      "tool",
+      "assistant",
+      "user",
+    ]);
+    const toolResults = conversation.filter((message) => message.role === "tool");
+    expect(toolResults).toHaveLength(1);
+    expect(toolResults[0]).toMatchObject({ tool_call_id: "call_new" });
+    expect(JSON.stringify(toolResults[0]?.content)).toContain("CLEAN");
+    expect(conversation.findIndex((message) => message.role === "tool")).toBe(
+      conversation.findIndex((message) => message.role === "assistant") + 1,
+    );
+  });
+
   it("does not re-emit client tool calls from the input as new output", async () => {
     const { config, sessions, handoffs } = await setup();
     backendMode = "tool";
